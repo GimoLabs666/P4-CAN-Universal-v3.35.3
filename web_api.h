@@ -4,6 +4,7 @@
 #include <stdarg.h>
 #include <new>
 #include "text_format_arduino.h"
+#include "feifan_capture.h"
 
 // WEB API / OTA / DASHBOARD SERVICE
 // Kept in the same translation unit to preserve proven runtime behavior.
@@ -2270,6 +2271,7 @@ static bool wifiApActivate(const String &requestedSsid, const String &requestedP
 // Called from setup before the web/BLE/USB writer tasks are launched. These
 // boot messages therefore cannot interleave with the USB CAN capture protocol.
 static void wifiApBootStart() {
+  p4UpLoad();
   Serial.println("[P4-CAN WiFi] Starting ESP-Hosted C6...");
   bool ready = p4NetworkBeginWifi();
   if (ready) {
@@ -2352,6 +2354,57 @@ static void httpWifiApply() {
   const bool ok = wifiApActivate(ssid, password, true);
   P4CAN_SERIAL_PRINTF("WiFi: AP config apply %s · SSID=%s IP=%s\n",
                 ok ? "OK" : "FAILED", wifiApActiveSsid.c_str(), WiFi.softAPIP().toString().c_str());
+}
+
+// ─── WiFi Uplink（中继）──────────────────────────────────────
+// GET  : 读状态（不返回密码）
+// POST : ssid / password 连接；带 off=1 关闭并退回纯 AP
+static void httpWifiUplink() {
+  if (server.method() == HTTP_POST) {
+    if (server.hasArg("off")) {
+      p4UpDisable();
+      String j = "{\"ok\":true,\"uplink\":";
+      j += p4UpStatusJson();
+      j += "}";
+      server.send(200, "application/json", j);
+      return;
+    }
+    String ssid = server.hasArg("ssid") ? server.arg("ssid") : String("");
+    String pass = server.hasArg("password") ? server.arg("password") : String("");
+    const bool openNet = server.hasArg("open") && server.arg("open") == "1";
+    ssid.trim();
+    if (ssid.length() == 0 || ssid.length() > 32 || pass.length() > 63 ||
+        (pass.length() > 0 && pass.length() < 8)) {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"bad-ssid-or-password\"}");
+      return;
+    }
+    if (!openNet && pass.length() == 0 && ssid == p4UpSsid) pass = p4UpPass;
+    if (!openNet && pass.length() == 0) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"password-required\"}");
+      return;
+    }
+    if (!p4UpApply(ssid, pass)) {
+      server.send(500, "application/json", "{\"ok\":false,\"error\":\"nvs-write\"}");
+      return;
+    }
+    String j = "{\"ok\":true,\"note\":\"joining\",\"uplink\":";
+    j += p4UpStatusJson();
+    j += "}";
+    server.send(200, "application/json", j);
+    return;
+  }
+  String j = "{\"ok\":true,\"uplink\":";
+  j += p4UpStatusJson();
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+static void httpWifiUplinkScan() {
+  String j = "{";
+  j += p4UpScanPoll();
+  j += "}";
+  server.send(200, "application/json", j);
 }
 
 // ─── S3XY BLE multi-device HTTP ──────────────────────────────
@@ -2654,7 +2707,12 @@ static void httpS3xyLogCsv() {
   server.sendContent("", 0);
 
 #else
-  server.send(404, "application/json", "{\"ok\":false,\"error\":\"S3XY diagnostics disabled in this build\"}");
+  server.sendHeader("Content-Disposition", "attachment; filename=P4-CAN_S3XY_multi.csv");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  server.sendContent("seq,ms,slot,type,rssi,len,data_hex,detail\n");
+  server.sendContent("# S3XY diagnostics disabled in this build\n");
+  server.sendContent("", 0);
 #endif
 }
 
@@ -3493,6 +3551,8 @@ static String v3FeaturePolicyJson() {
   jw.boolean("lab", labMenuEnabled);
   jw.boolean("preheat", preheatMenuEnabled);
   jw.boolean("doorCancel", doorCancelReported);
+  jw.boolean("banned", bannedCar);
+  jw.boolean("tlsscRestore", tlsscRestoreEnabled);
   writeProfileCapabilityJson(jw);
   jw.boolean("s3xy", s3xyBluetoothMasterIsEnabled());
   jw.finish();
@@ -3731,6 +3791,43 @@ static void httpProfileSelect() {
   server.send(200, "application/json", "{\"ok\":true,\"rebooting\":true}");
   delay(300);
   restartP4CanSafely();
+}
+
+static void httpFeatureBanned() {
+  bool enabled;
+  if (!httpBoolArg("enabled", enabled)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}");
+    return;
+  }
+  FeatureCfgSnapshot next = featureCfgRuntimeSnapshot();
+  next.banned = enabled;
+  if (!enabled) next.restore = false;
+  if (!featureCfgPersistCandidate(next)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
+  featureCfgRuntimeRestore(next);
+  server.send(200, "application/json", v3FeaturePolicyJson());
+}
+
+static void httpFeatureTlsscRestore() {
+  bool enabled;
+  if (!httpBoolArg("enabled", enabled)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid enabled\"}");
+    return;
+  }
+  if (enabled && !bannedCar) {
+    server.send(409, "application/json", "{\"ok\":false,\"error\":\"restore not allowed until Banned Car is on\"}");
+    return;
+  }
+  FeatureCfgSnapshot next = featureCfgRuntimeSnapshot();
+  next.restore = enabled;
+  if (!featureCfgPersistCandidate(next)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
+  featureCfgRuntimeRestore(next);
+  server.send(200, "application/json", v3FeaturePolicyJson());
 }
 
 static void httpFeatureLab() {
@@ -4001,6 +4098,206 @@ static void httpCanGpioSet() {
   restartP4CanSafely();
 }
 // End CAN GPIO configuration.
+// ─── 独立抓包（/api/capture/*）────────────────────────────────────────────
+static const char *ffCapBusName(uint8_t bus) {
+  return bus == 0 ? "A" : (bus == 1 ? "B" : (bus == 2 ? "C" : "?"));
+}
+
+static String ffCapStatsJson() {
+  String j = "{\"ok\":true,\"on\":";
+  j += ffCapOn ? "true" : "false";
+  j += ",\"cap\":"; j += (unsigned long)ffCapCap;
+  j += ",\"total\":"; j += (unsigned long)ffCapTotal;
+  j += ",\"seq\":"; j += (unsigned long)ffCapSeq;
+  j += ",\"busMask\":"; j += (unsigned int)ffCapBusMask;
+  j += ",\"idFilter\":"; j += (unsigned int)ffCapId;
+  j += ",\"psram\":"; j += ffCapPsram ? "true" : "false";
+  j += ",\"startMs\":"; j += (unsigned long)ffCapStartMs;
+  j += ",\"uptimeMs\":"; j += (unsigned long)millis();
+  j += "}";
+  return j;
+}
+
+static void httpCapStatus() { server.send(200, "application/json", ffCapStatsJson()); }
+
+static void httpCapStart() {
+  uint8_t mask = 0x07;
+  if (server.hasArg("bus")) {
+    String b = server.arg("bus");
+    b.trim(); b.toUpperCase();
+    mask = 0;
+    if (b.indexOf('A') >= 0) mask |= 0x01;
+    if (b.indexOf('B') >= 0) mask |= 0x02;
+    if (b.indexOf('C') >= 0) mask |= 0x04;
+  }
+  uint16_t idFilter = 0;
+  if (server.hasArg("id")) {
+    String raw = server.arg("id");
+    raw.trim();
+    if (raw.startsWith("0x") || raw.startsWith("0X")) raw = raw.substring(2);
+    if (raw.length() > 0 && raw.length() <= 4) {
+      bool hexOk = true;
+      for (size_t i = 0; i < raw.length(); i++) {
+        const char c = raw[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+          hexOk = false;
+          break;
+        }
+      }
+      if (hexOk) idFilter = (uint16_t)strtoul(raw.c_str(), nullptr, 16);
+    }
+  }
+  if (!ffCapStart(mask, idFilter)) {
+    server.send(507, "application/json",
+                "{\"ok\":false,\"error\":\"out-of-memory\"}");
+    return;
+  }
+  server.send(200, "application/json", ffCapStatsJson());
+}
+
+static void httpCapStop() {
+  ffCapStop();
+  server.send(200, "application/json", ffCapStatsJson());
+}
+
+static void httpCapClear() {
+  ffCapClear();
+  server.send(200, "application/json", ffCapStatsJson());
+}
+
+// 最近 limit 行（按时间正序返回），页面用来做实时列表。
+static void httpCapFrames() {
+  uint32_t limit = server.hasArg("limit") ? (uint32_t)server.arg("limit").toInt() : 30u;
+  if (limit == 0u) limit = 30u;
+  if (limit > 60u) limit = 60u;
+  static FfCapEntry snap[60];
+  uint32_t n = 0;
+  if (!ffCapBuf || ffCapCap == 0u) {
+    server.send(200, "application/json", "{\"ok\":true,\"first\":0,\"rows\":[]}");
+    return;
+  }
+  portENTER_CRITICAL(&ffCapMux);
+  const uint32_t total = ffCapTotal;
+  const uint32_t cap = ffCapCap;
+  uint32_t have = total < cap ? total : cap;
+  if (have > limit) have = limit;
+  // 从「最新」往回取 have 行，再倒序写出
+  for (uint32_t i = 0; i < have; i++) {
+    const uint32_t back = have - 1u - i;
+    const uint32_t idx = (total - 1u - back) % cap;
+    snap[i] = ffCapBuf[idx];
+  }
+  n = have;
+  portEXIT_CRITICAL(&ffCapMux);
+
+  const uint32_t firstSeq = ffCapFirstSeq();
+  const uint32_t baseSeq = (ffCapTotal >= n) ? (ffCapTotal - n) : 0u;
+  (void)firstSeq;
+  String j = "{\"ok\":true,\"first\":";
+  j += (unsigned long)baseSeq;
+  j += ",\"rows\":[";
+  for (uint32_t i = 0; i < n; i++) {
+    if (i) j += ',';
+    const FfCapEntry &e = snap[i];
+    j += "{\"seq\":"; j += (unsigned long)(baseSeq + i);
+    j += ",\"ms\":"; j += (unsigned long)e.ms;
+    j += ",\"bus\":\""; j += ffCapBusName(e.bus); j += "\"";
+    j += ",\"id\":"; j += (unsigned int)e.id;
+    j += ",\"dlc\":"; j += (unsigned int)e.dlc;
+    j += ",\"hex\":\"";
+    static const char *kHexDigit = "0123456789ABCDEF";
+    char hb[3];
+    for (uint8_t k = 0; k < e.dlc; k++) {
+      hb[0] = kHexDigit[(e.d[k] >> 4) & 0x0F];
+      hb[1] = kHexDigit[e.d[k] & 0x0F];
+      hb[2] = 0;
+      if (k) j += ' ';
+      j += hb;
+    }
+    j += "\"}";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
+}
+
+// 整段导出 CSV。逐行 sendContent，不把几十万行拼进一个 String。
+static void httpCapCsv() {
+  const uint32_t total = ffCapTotal;
+  const uint32_t cap = ffCapCap;
+  uint32_t have = ffCapBuf ? (total < cap ? total : cap) : 0u;
+  server.sendHeader("Content-Disposition", "attachment; filename=P4-CAN_capture.csv");
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("X-P4-CAN-CSV-Rows", String((unsigned long)have));
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/csv", "");
+  server.sendContent("seq,ms,bus,id_hex,id_dec,dlc,d0,d1,d2,d3,d4,d5,d6,d7\r\n");
+  if (have == 0u) {
+    server.sendContent("", 0);
+    return;
+  }
+
+  static const char *kHexDigit = "0123456789ABCDEF";
+  static FfCapEntry batch[64];
+  const uint32_t firstSeq = (total > have) ? (total - have) : 0u;
+  String chunk;
+  chunk.reserve(2048);
+  uint32_t done = 0;
+  uint32_t batches = 0;
+  while (done < have) {
+    // 只在拷贝这 64 行时持有自旋锁：导出很慢，绝不能把中断关几秒。
+    uint32_t n = 0;
+    portENTER_CRITICAL(&ffCapMux);
+    while (n < 64u && done + n < have) {
+      batch[n] = ffCapBuf[(firstSeq + done + n) % cap];
+      n++;
+    }
+    portEXIT_CRITICAL(&ffCapMux);
+
+    for (uint32_t i = 0; i < n; i++) {
+      const FfCapEntry &e = batch[i];
+      chunk += (unsigned long)(firstSeq + done + i);
+      chunk += ',';
+      chunk += (unsigned long)e.ms;
+      chunk += ',';
+      chunk += ffCapBusName(e.bus);
+      chunk += ",0x";
+      char idb[5];
+      idb[0] = kHexDigit[(e.id >> 12) & 0x0F];
+      idb[1] = kHexDigit[(e.id >> 8) & 0x0F];
+      idb[2] = kHexDigit[(e.id >> 4) & 0x0F];
+      idb[3] = kHexDigit[e.id & 0x0F];
+      idb[4] = 0;
+      chunk += idb;
+      chunk += ',';
+      chunk += (unsigned int)e.id;
+      chunk += ',';
+      chunk += (unsigned int)e.dlc;
+      for (uint8_t k = 0; k < 8; k++) {
+        chunk += ',';
+        if (k < e.dlc) {
+          char hb[3];
+          hb[0] = kHexDigit[(e.d[k] >> 4) & 0x0F];
+          hb[1] = kHexDigit[e.d[k] & 0x0F];
+          hb[2] = 0;
+          chunk += hb;
+        }
+      }
+      chunk += "\r\n";
+    }
+    done += n;
+    if (chunk.length() >= 1536) {
+      server.sendContent(chunk);
+      chunk = "";
+    }
+    // 每 8 批让一次 CPU/CAN 任务，避免导出把系统拖住。
+    if ((++batches & 0x07u) == 0u) vTaskDelay(1);
+  }
+  if (chunk.length()) server.sendContent(chunk);
+  server.sendContent("", 0);
+}
+
+
+#include "feifan_api.h"
 
 static bool resetFirmwareSettingsPreserveProfileAndBle() {
   // Deliberately preserve v3profile, wifiap, s3xy and s3xyreg. p4meta is internal
@@ -4608,7 +4905,6 @@ static void httpServiceSettingsEnter(){if(serviceSettingsEnter()!=ESP_OK){server
 static void httpServiceSettingsRestore(){bool enabled;if(!httpBoolArg("enabled",enabled)){server.send(400,"application/json","{\"error\":\"invalid-enabled\"}");return;}if(!serviceSettingsSetRestore(enabled)){server.send(503,"application/json","{\"error\":\"save-failed-or-busy\"}");return;}httpServiceSettingsStats();}
 
 #include "automatic_shift/gear_shift_web.h"
-#include "lighting/lighting_web.h"
 
 static void httpFsdSettingsStats() {
   const uint32_t epoch=canTxEpochSnapshot(), now=(uint32_t)millis();
@@ -5871,6 +6167,32 @@ static String homeFastSnapshotToJson() {
   jw.boolean("lastTxValid", r79LastTxValidLocal);
   jw.u32("lastTxAgeMs", r79LastTxMsLocal ? now - r79LastTxMsLocal : 999999UL);
   jw.endObject();
+  // 电池卡：BMS 只读解析结果（0x292 SOCave / 0x33A UI_Range）。
+  {
+    const FeifanBatterySnapshot batt = feifanBatterySnapshot();
+    char hex292[17] = {};
+    char hex33A[17] = {};
+    for (uint8_t i = 0; i < 8; ++i) {
+      snprintf(hex292 + i * 2, 3, "%02X", (unsigned)batt.last292[i]);
+      snprintf(hex33A + i * 2, 3, "%02X", (unsigned)batt.last33A[i]);
+    }
+    jw.beginObject("battery");
+    jw.boolean("socValid", batt.socValid);
+    jw.u32("socTenths", batt.socTenths);
+    jw.u32("socPct", (uint32_t)(batt.socTenths / 10U));
+    jw.boolean("rangeValid", batt.rangeValid);
+    jw.u32("rangeKm", batt.rangeKm);
+    jw.u32("uiSoc", batt.uiSocPct);
+    jw.u32("socBus", batt.socBus == 0xFFu ? 9U : batt.socBus);
+    jw.u32("rangeBus", batt.rangeBus == 0xFFu ? 9U : batt.rangeBus);
+    jw.u32("socFrames", batt.socFrames);
+    jw.u32("rangeFrames", batt.rangeFrames);
+    jw.u32("socAgeMs", batt.socValid ? (now - batt.lastSocMs) : 999999UL);
+    jw.u32("rangeAgeMs", batt.rangeValid ? (now - batt.lastRangeMs) : 999999UL);
+    jw.string("hex292", hex292);
+    jw.string("hex33A", hex33A);
+    jw.endObject();
+  }
   jw.finish();
   return j;
 }
@@ -6585,12 +6907,15 @@ static void webTask(void *arg) {
   server.on("/api/system/can-gpio", HTTP_POST, httpCanGpioSet);
   server.on("/api/wifi/status", HTTP_GET, httpWifiStatus);
   server.on("/api/wifi/apply", HTTP_POST, httpWifiApply);
+  server.on("/api/wifi/uplink", HTTP_GET, httpWifiUplink);
+  server.on("/api/wifi/uplink", HTTP_POST, httpWifiUplink);
+  server.on("/api/wifi/uplink/scan", HTTP_GET, httpWifiUplinkScan);
   server.on("/api/ota/status", HTTP_GET, httpOtaStatus);
   server.on("/update", HTTP_POST, httpOtaFinish, httpOtaUpload);
 
   if (!vehicleProfileSetupMode && !vehicleProfileNvsError) {
-    server.on("/api/lighting/stats",HTTP_GET,httpLightingStats);
-    server.on("/api/lighting/update",HTTP_POST,httpLightingUpdate);
+    server.on("/api/lighting/stats",HTTP_GET,httpFfLightingStats);
+    server.on("/api/lighting/update",HTTP_POST,httpFfLightingUpdate);
     server.on("/api/service-mode/stats",HTTP_GET,httpServiceSettingsStats);
     server.on("/api/service-mode/enter",HTTP_POST,httpServiceSettingsEnter);
     server.on("/api/service-mode/restore",HTTP_POST,httpServiceSettingsRestore);
@@ -6636,6 +6961,8 @@ static void webTask(void *arg) {
               httpSummonHeartbeatOverrideUpdate);
     server.on("/api/features/status", HTTP_GET, httpFeatureStatus);
     server.on("/api/features/lab", HTTP_POST, httpFeatureLab);
+    server.on("/api/features/banned", HTTP_POST, httpFeatureBanned);
+    server.on("/api/features/tlssc-restore", HTTP_POST, httpFeatureTlsscRestore);
     server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
     server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);
@@ -6673,6 +7000,12 @@ static void webTask(void *arg) {
     server.on("/api/researchcapture/mode", HTTP_POST, httpResearchCaptureMode);
     server.on("/api/researchcapture/reset", HTTP_POST, httpResearchCaptureReset);
     server.on("/api/researchcapture/log.csv", HTTP_GET, httpResearchCaptureCsv);
+    server.on("/api/capture/status", HTTP_GET, httpCapStatus);
+    server.on("/api/capture/start", HTTP_POST, httpCapStart);
+    server.on("/api/capture/stop", HTTP_POST, httpCapStop);
+    server.on("/api/capture/clear", HTTP_POST, httpCapClear);
+    server.on("/api/capture/frames", HTTP_GET, httpCapFrames);
+    server.on("/api/capture/export.csv", HTTP_GET, httpCapCsv);
     server.on("/api/drivermonitor/stats", HTTP_GET, httpDriverMonitorStats);
     server.on("/api/drivermonitor/start", HTTP_POST, httpDriverMonitorStart);
     server.on("/api/drivermonitor/reset", HTTP_POST, httpDriverMonitorReset);
@@ -6704,6 +7037,7 @@ static void webTask(void *arg) {
     server.on("/api/s3xy/auto-disable", HTTP_POST, httpS3xyAutoDisable);
     server.on("/api/s3xy/clear", HTTP_POST, httpS3xyClear);
     server.on("/api/s3xy/log.csv", HTTP_GET, httpS3xyLogCsv);
+    feifanRegisterRoutes();
   }
   server.begin();
 

@@ -4659,7 +4659,7 @@ static bool ulcCfgReadOk = true;
 static bool autoLaneChangeCfgReadOk = true;
 
 struct FeatureCfgSnapshot {
-  bool lab, door, apDrive;
+  bool lab, banned, door, restore, apDrive;
   uint8_t regen;
   bool rightScroll;
   uint16_t rightInterval;
@@ -4668,8 +4668,8 @@ struct FeatureCfgSnapshot {
   uint16_t tsl9Interval;
 };
 static FeatureCfgSnapshot featureCfgRuntimeSnapshot() {
-  FeatureCfgSnapshot out = {labMenuEnabled, doorOpenCancelEnabled,
-      apDriveProfileEnabled, apDriveProfileRegenRaw,
+  FeatureCfgSnapshot out = {labMenuEnabled, bannedCar, doorOpenCancelEnabled,
+      tlsscRestoreEnabled, apDriveProfileEnabled, apDriveProfileRegenRaw,
       false, 0u, 0u, false, 0u};
   portENTER_CRITICAL(&nagRightScrollMux);
   out.rightScroll = nagTorqueRightScrollEnabled;
@@ -4682,7 +4682,9 @@ static FeatureCfgSnapshot featureCfgRuntimeSnapshot() {
 }
 static void featureCfgRuntimeRestore(const FeatureCfgSnapshot &value) {
   labMenuEnabled = value.lab;
+  bannedCar = value.banned;
   doorOpenCancelEnabled = value.door;
+  tlsscRestoreEnabled = value.restore;
   portENTER_CRITICAL(&stateMux);
   apDriveProfileEnabled = value.apDrive; apDriveProfileRegenRaw = value.regen;
   portEXIT_CRITICAL(&stateMux);
@@ -5082,6 +5084,7 @@ static void featureCfgLoad() {
     if (!featuresOpened || !nvsCheckedReadBlob("features", "cfg3282", bytes, sizeof(bytes), found) ||
         (found && bytes[0] != 1u)) { featureCfgReadOk = false; return; }
     const bool storedLab = found ? bytes[1] != 0u : prefs.getBool("lab", false);
+    const bool storedBanned = found ? bytes[2] != 0u : prefs.getBool("banned", false);
     const bool hasDriverMonitoringControl =
         featuresOpened && prefs.isKey("dmsDisable");
     const bool persistedDriverMonitoringControl =
@@ -5094,6 +5097,7 @@ static void featureCfgLoad() {
         featuresOpened && prefs.getBool("isaSuppress", false);
     const uint8_t persistedBlinkerTx = prefs.getUChar("blinkTx", 0xFFu);
     const bool storedDoor = found ? bytes[3] != 0u : prefs.getBool("doorCancel", false);
+    const bool storedRestore = found ? bytes[4] != 0u : prefs.getBool("tlRestore", false);
     const bool persistedApDriveProfile = found ? bytes[5] != 0u : prefs.getBool("apDrive", false);
     const uint8_t persistedApRegen = found ? bytes[6] : prefs.getUChar("apRegen", AP_DRIVE_REGEN_REDUCED_RAW);
     const bool persistedRightScroll = found ? bytes[7] != 0u : prefs.getBool("rsEnabled", false);
@@ -5108,7 +5112,9 @@ static void featureCfgLoad() {
     prefs.end();
     if (!featureCfgReadOk) return;
     labMenuEnabled = storedLab;
+    bannedCar = storedBanned;
     doorOpenCancelEnabled = storedDoor;
+    tlsscRestoreEnabled = storedBanned && storedRestore;
     portENTER_CRITICAL(&blinkAMux);
     blinkerTxMode = blinkerTxStoredModePure(
         persistedBlinkerTx, activeProfileIsYl());
@@ -5180,25 +5186,15 @@ static bool featureCfgPersistCandidate(const FeatureCfgSnapshot &v) {
   const uint16_t interval = apRightScrollIntervalSanitizePure(v.rightInterval);
   const uint16_t tsl9Interval = apRightScrollIntervalSanitizePure(v.tsl9Interval);
   const uint8_t bytes[14] = {1u, (uint8_t)v.lab,
-      0u, // Retired cfg3282 offset 2; preserve the 14-byte layout.
+      (uint8_t)v.banned,
       (uint8_t)((activeProfileBodyControlsSupported() || activeProfileIsYl()) && v.door),
-      0u, // Retired cfg3282 offset 4.
+      (uint8_t)v.restore,
       (uint8_t)(activeProfileApDriveProfileSupported() && v.apDrive),
       apDriveRegenRawSelectablePure(v.regen) ? v.regen : AP_DRIVE_REGEN_REDUCED_RAW,
       (uint8_t)v.rightScroll, (uint8_t)interval, (uint8_t)(interval >> 8u),
       nagRightScrollPatternSanitize(v.rightPattern), (uint8_t)v.tsl9Periodic,
       (uint8_t)tsl9Interval, (uint8_t)(tsl9Interval >> 8u)};
   const bool saved = nvsCheckedWriteBlob("features", "cfg3282", bytes, sizeof(bytes));
-  if (saved) {
-    // Retired scalar keys are best-effort cleanup after the active blob is durable.
-    // Cleanup failure must not turn a committed settings save into a failure.
-    Preferences retired;
-    if (retired.begin("features", false)) {
-      (void)P4_CAN_DIAG_NVS_WRITE(1, retired.remove("banned"));
-      (void)P4_CAN_DIAG_NVS_WRITE(1, retired.remove("tlRestore"));
-      retired.end();
-    }
-  }
   return saved;
 }
 

@@ -225,6 +225,12 @@ static constexpr uint32_t LIGHTING_AP_GATE_FRESH_MS = 3000u;
 //
 // TODO(verify): 5 and 6 were never observed on this car; they are accepted only
 // because teslaApStateActivePure already treats them as engaged everywhere else.
+static inline bool lightingAgeOkPure(uint32_t nowMs, uint32_t stampMs, uint32_t windowMs) {
+  if (stampMs == 0u) return false;
+  const int32_t diff = (int32_t)(nowMs - stampMs);
+  return diff <= 0 || (uint32_t)diff <= windowMs;
+}
+
 static inline bool lightingApStateEngagedPure(uint8_t dasState) {
   return dasState == 3u || dasState == 4u || dasState == 5u || dasState == 6u;
 }
@@ -240,7 +246,7 @@ static inline bool lightingApGateActivePure(bool gateLatched, bool dasValid,
   // off", which is a different statement.
   if (dasMs == 0u) return true;
   if (!dasValid) return false;
-  if ((uint32_t)(nowMs - dasMs) > LIGHTING_AP_GATE_FRESH_MS) return false;
+  if (!lightingAgeOkPure(nowMs, dasMs, LIGHTING_AP_GATE_FRESH_MS)) return false;
   return lightingApStateEngagedPure(dasState);
 }
 
@@ -310,10 +316,8 @@ static inline bool lightingHighBeamFeedbackLostPure(bool demandBeamLit,
                                                     uint8_t mirror3f5d4 = 0u,
                                                     bool mirror3f5d4Seen = false) {
   if (!demandBeamLit) return false;
-  const bool f6Fresh = status3f6Ms != 0u &&
-                       (uint32_t)(nowMs - status3f6Ms) <= LIGHTING_3F6_FRESH_MS;
-  const bool f5Fresh = mirror3f5Ms != 0u &&
-                       (uint32_t)(nowMs - mirror3f5Ms) <= LIGHTING_3F5_FRESH_MS;
+  const bool f6Fresh = lightingAgeOkPure(nowMs, status3f6Ms, LIGHTING_3F6_FRESH_MS);
+  const bool f5Fresh = lightingAgeOkPure(nowMs, mirror3f5Ms, LIGHTING_3F5_FRESH_MS);
   // Newest wins; a tie belongs to 0x3F5. A stale 0x3F6 must never veto a fresh
   // 0x3F5, which is what the old "0x3F6 first" ordering did.
   if (f6Fresh && (!f5Fresh || (int32_t)(status3f6Ms - mirror3f5Ms) > 0)) {
@@ -348,11 +352,9 @@ static inline void lightingBeamReportPure(uint32_t nowMs, uint32_t status3f6Ms,
   fresh = false;
   lit = false;
   cancel = false;
-  const bool f6Fresh = status3f6Ms != 0u &&
-                       (uint32_t)(nowMs - status3f6Ms) <= LIGHTING_3F6_FRESH_MS &&
+  const bool f6Fresh = lightingAgeOkPure(nowMs, status3f6Ms, LIGHTING_3F6_FRESH_MS) &&
                        status3f6 != LIGHTING_3F6_BEAM_SNA;
-  const bool f5Fresh = mirror3f5Ms != 0u &&
-                       (uint32_t)(nowMs - mirror3f5Ms) <= LIGHTING_3F5_FRESH_MS;
+  const bool f5Fresh = lightingAgeOkPure(nowMs, mirror3f5Ms, LIGHTING_3F5_FRESH_MS);
   // 0x3F6 answers only when it is strictly newer; a tie belongs to 0x3F5's d4.
   if (f6Fresh && (!f5Fresh || (int32_t)(status3f6Ms - mirror3f5Ms) > 0)) {
     // Only an explicit OFF is evidence of a cancel. FAULT ("the lamp is not
@@ -520,7 +522,8 @@ static constexpr uint32_t LIGHTING_AP1_PUSH_SPACING_MS = 10u;
 // reported lit. The retry is bounded on purpose: an unbounded loop on the stalk
 // channel reads to the body controller as a jammed lever.
 static constexpr uint32_t LIGHTING_AP1_TOPUP_RETRY_MS = 300u;
-static constexpr uint8_t LIGHTING_AP1_TOPUP_MAX_ATTEMPTS = 8u;
+static constexpr uint8_t LIGHTING_AP1_TOPUP_MAX_ATTEMPTS = 12u;
+static constexpr uint32_t LIGHTING_AP1_SPENT_COOLDOWN_MS = 2500u;
 // A car push still on the wire owns the channel. The window is measured from the
 // last PUSH frame seen (not from the rising edge) because the car's own train
 // keeps delivering frames for ~150 ms after the edge.
@@ -607,7 +610,15 @@ static inline bool lightingAp1TopupDuePure(LightingAp1PushPure &s, bool demand,
   }
   // A train in flight always finishes, whatever the report says.
   if (s.left != 0u) return true;
-  if (s.spent) return false;
+  if (s.spent) {
+    if (s.lastTrainMs == 0u ||
+        (uint32_t)(nowMs - s.lastTrainMs) < LIGHTING_AP1_SPENT_COOLDOWN_MS) {
+      return false;
+    }
+    // 冷却期结束后允许在 AP 强制远光仍处于激活状态时重新补发，防止自动远光回落后再也点不亮。
+    s.spent = false;
+    s.attempts = 0u;
+  }
   // The driver's own push owns the channel (T1).
   if (profile == LIGHTING_TOPUP_PROFILE_RETRY) {
     if (carPushActive) {
@@ -1735,4 +1746,108 @@ static inline void lightingMaintTickPure(LightingMaintPure &s, uint32_t nowMs) {
 static inline void lightingMaintClearPure(LightingMaintPure &s) {
   s = LightingMaintPure{};
   s.state = LIGHTING_MAINT_IDLE;
+}
+
+// ---------------------------------------------------------------------------
+// 喇叭开关检测与远光爆闪联动 (Model3CAN.dbc 0x3C2 MUX0 bit2: VCLEFT_hornSwitchPressed)
+// ---------------------------------------------------------------------------
+
+static constexpr uint8_t LIGHTING_3C2_HORN_MUX0 = 0u;
+static constexpr uint8_t LIGHTING_3C2_HORN_MASK = 0x04u;
+static constexpr uint32_t LIGHTING_HORN_FLASH_HALF_MS = 70u;
+static constexpr uint32_t LIGHTING_HORN_STALE_MS = 600u;
+
+static inline bool lightingVcleftHornPressedPure(const uint8_t data[8], uint8_t dlc,
+                                                bool &validMux0) {
+  validMux0 = (data != nullptr && dlc == 8u &&
+               (uint8_t)(data[LIGHTING_3C2_MUX_BYTE] & 0x03u) == LIGHTING_3C2_HORN_MUX0);
+  return validMux0 && ((data[0] & LIGHTING_3C2_HORN_MASK) != 0u);
+}
+
+struct LightingHornFlashPure {
+  bool prevPressed;
+  bool pressed;
+  bool active;
+  bool pull;
+  bool releaseNeeded;
+  uint8_t burstEdgesLeft;
+  uint32_t lastEdgeMs;
+  uint32_t lastMux0Ms;
+};
+
+static inline void lightingHornFlashResetPure(LightingHornFlashPure &s) {
+  s = LightingHornFlashPure{};
+}
+
+static inline void lightingHornFlashObservePure(LightingHornFlashPure &s, bool enabled,
+                                                bool pressedNow, bool validMux0,
+                                                uint32_t nowMs) {
+  if (!validMux0) return;
+  const uint32_t stamp = nowMs != 0u ? nowMs : 1u;
+  s.lastMux0Ms = stamp;
+  if (!enabled) {
+    if (s.active && s.pull) s.releaseNeeded = true;
+    s.active = false;
+    s.pull = false;
+    s.burstEdgesLeft = 0u;
+    s.pressed = false;
+    s.prevPressed = pressedNow;
+    return;
+  }
+  s.pressed = pressedNow;
+  if (pressedNow && !s.prevPressed && !s.active) {
+    // 轻按至少完成 2 次完整远光闪烁（4 个 70ms 边沿：亮->灭->亮->灭）
+    s.active = true;
+    s.pull = true;
+    s.releaseNeeded = false;
+    s.burstEdgesLeft = 3u;
+    s.lastEdgeMs = stamp;
+  }
+  s.prevPressed = pressedNow;
+}
+
+static inline bool lightingHornFlashStepPure(LightingHornFlashPure &s, bool enabled,
+                                             uint32_t nowMs) {
+  if (s.pressed && s.lastMux0Ms != 0u &&
+      (uint32_t)(nowMs - s.lastMux0Ms) >= LIGHTING_HORN_STALE_MS) {
+    s.pressed = false;
+    s.prevPressed = false;
+  }
+  if (!enabled) {
+    if (s.active) {
+      if (s.pull) s.releaseNeeded = true;
+      s.active = false;
+      s.pull = false;
+      s.burstEdgesLeft = 0u;
+    }
+    return false;
+  }
+  if (!s.active) return false;
+  if (s.burstEdgesLeft == 0u && !s.pressed) {
+    s.active = false;
+    s.pull = false;
+    s.releaseNeeded = true;
+    return false;
+  }
+  if ((uint32_t)(nowMs - s.lastEdgeMs) >= LIGHTING_HORN_FLASH_HALF_MS) {
+    s.lastEdgeMs = nowMs;
+    if (s.burstEdgesLeft > 0u) {
+      s.burstEdgesLeft--;
+      s.pull = !s.pull;
+      if (s.burstEdgesLeft == 0u && !s.pressed) {
+        s.active = false;
+        s.pull = false;
+        s.releaseNeeded = true;
+        return false;
+      }
+    } else if (s.pressed) {
+      s.pull = !s.pull;
+    } else {
+      s.active = false;
+      s.pull = false;
+      s.releaseNeeded = true;
+      return false;
+    }
+  }
+  return s.pull;
 }

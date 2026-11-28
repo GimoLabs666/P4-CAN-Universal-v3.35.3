@@ -53,6 +53,7 @@
 #include "r79_timing_driver.h"
 #include "esp32-hal-hosted.h"
 #include "p4_network.h"
+#include "p4_uplink.h"
 #include "summon_state_pure.h"
 #include "auto_blinker_pure.h"
 #include "runtime_gate_pure.h"
@@ -78,6 +79,7 @@
 #include "fixed_point_pure.h"
 #include "text_format_arduino.h"
 #include "json_writer_arduino.h"
+#include "feifan_battery.h"   // BMS 只读解析（首页电池卡数据源）
 
 #define FW_VERSION "v3.35.3"
 
@@ -94,7 +96,6 @@
 #include "automatic_shift/gear_shift_runtime.h"
 #include "continuous_ap_runtime.h"
 #include "preheat_runtime.h"
-#include "lighting/lighting_runtime.h"
 #include "web_api.h"
 #include "can_runtime.h"
 #include "can_usb_logger_task.h"
@@ -227,8 +228,9 @@ void setup() {
   featureCfgLoad();
   fsdSettingsLoad();
   gearShiftConfigLoad();
+  feifanEapNrLoad();
   serviceSettingsLoad();
-  lightingSettingsLoad();
+  ffLightLoad();
   continuousApControlLoad();
   nagCfgLoad();
   summonCfgLoad();
@@ -302,7 +304,7 @@ void setup() {
   bootCaptureMarkOnce(&bootCapCanInitDoneMs);
   if (!recoveryStartCanTasks()) restartP4CanSafely();
   if(xTaskCreatePinnedToCore(gearShiftTask,"autoShift",12288,nullptr,2,nullptr,0)!=pdPASS)restartP4CanSafely();
-  if(xTaskCreatePinnedToCore(lightingTask,"lighting",4096,nullptr,1,nullptr,0)!=pdPASS)restartP4CanSafely();
+  if(xTaskCreatePinnedToCore(ffLightingTask,"lighting",4096,nullptr,1,nullptr,0)!=pdPASS)restartP4CanSafely();
   bootCaptureMarkOnce(&bootCapCanTasksStartedMs);
 
   BaseType_t retSup = xTaskCreatePinnedToCore(canSupervisorTask, "canSup", 6144, nullptr, 3, &canSupervisorHandle, 0);
@@ -367,5 +369,6 @@ void loop() {
     );
   }
 #endif
+  p4UpLoop();
   vTaskDelay(pdMS_TO_TICKS(1000));
 }

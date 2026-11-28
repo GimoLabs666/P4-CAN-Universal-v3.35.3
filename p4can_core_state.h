@@ -138,6 +138,8 @@ static volatile bool dasAutoLaneChangeStateValid = false;
 // v3.3 top-level feature switches loaded before CAN/BLE runtime starts.
 static volatile bool labMenuEnabled = false;
 static volatile bool doorOpenCancelEnabled = false;
+static volatile bool bannedCar = false;
+static volatile bool tlsscRestoreEnabled = false;
 static portMUX_TYPE driverMonitoringControlMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool driverMonitoringDisableEnabled = false;
 static portMUX_TYPE isaSuppressionControlMux = portMUX_INITIALIZER_UNLOCKED;

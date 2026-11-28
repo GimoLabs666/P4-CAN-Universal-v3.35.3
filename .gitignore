@@ -1,0 +1,16 @@
+# 构建产物
+build/
+build-merged/
+*.bin
+*.elf
+*.map
+*.o
+
+# 前端改版过程中的本地快照（不进仓库）
+dashboard_source.before_*.html
+
+# 系统
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
