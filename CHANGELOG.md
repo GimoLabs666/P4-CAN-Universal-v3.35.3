@@ -1,3 +1,16 @@
+# P4-CAN Universal v3.35.3 · AMEN 定制版 — 2026-11-30
+
+本分支改动，基于上游 v3.35.3。上游来源与致谢见 README「上游项目与致谢」。
+
+- Fix Summon aborting with "Cruise control disabled". Root cause: the driver-monitoring suppression kept cloning a 0x3FD mux1 frame with the cabin-camera bit through `r79DmsOnlyTransmit()` while a Summon session was live (the car mirrors an AP-active DAS state), and the vehicle read it as a driver grab. `r79DmsControlActive()` now returns false during a Summon session or while parked, so neither the R79 overlay nor the DMS-only clone frame is emitted. Verified 2/2 with driver monitoring left enabled.
+- Add a global master kill switch. All injection TX goes through `p4CanSendFrame()` / `p4CanSendB()`, which now reject when the switch is on and count the rejection in `p4CanTxRejected[bus]`. Persisted in NVS (`master` / `kill`), exposed as `GET|POST /api/features/master`, and surfaced as the first row of the Experimental page ("全部功能总开关") only — home and settings pages unchanged.
+- Add Wi-Fi uplink reconnect backoff: 15 s × 3, then 60 s × 3, then 300 s, capped at 30 s when the car is parked, instead of a fixed 15 s retry that triggered a full-channel scan every cycle. `/api/wifi/uplink` now also reports `failStreak`, `retryMs` and `parked`.
+- Fix Summon-era R79 arbitration noise: `r79TxDecisionPure()` no longer sends 0x3FD by default outside AP, and Summon confirmation now takes precedence over the mirrored AP label.
+- Fix Lighting tearing the BODY bus: injections now follow a fresh factory frame (`LIGHTING_FOLLOW_WINDOW_MS = 40` token model) instead of re-posting 0x249 / 0x273 on a 100 ms half-period, 0x273 gains echo filtering, and the module self-fuses to IDLE after 3 consecutive TX failures. 0x3E9 AP high-beam / dynamic brake now follow-frame instead of the former >=20 ms floor re-post.
+- Add BMS data to the home page from `0x292` (SOCave) and `0x33A` (UI_Range / UI_SOC), with a graceful "0x292/0x33A not received" fallback.
+- Add TLSSC no-restart: patch the `0x331` DAS configuration from the first frame after boot so the head unit recognises it without a reboot (requires Banned Vehicle + TLSSC Restore).
+- Rebuild the dashboard: companion-style home page (vehicle card, tinted metric tiles, battery ring, row switches), iOS-style settings list, full zh-CN, corrected settings-to-panel mapping.
+
 # P4-CAN Universal v3.35.3 — 2026-11-19
 
 

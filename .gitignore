@@ -8,6 +8,15 @@ build-merged/
 
 # 前端改版过程中的本地快照（不进仓库）
 dashboard_source.before_*.html
+dashboard_source.broken_structure.html
+
+# 每次改动前的单文件备份目录
+_backup_*/
+
+# 本地编译日志与临时脚本
+compile*.log
+_chk*.py
+_pt.py
 
 # 系统
 .DS_Store

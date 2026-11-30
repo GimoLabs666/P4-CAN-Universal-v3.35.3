@@ -235,10 +235,41 @@ static esp_err_t p4CanReadFrame(uint8_t bus, CanFrame *out) {
   return ESP_OK;
 }
 static esp_err_t p4CanReadFrameA(CanFrame *out) { return p4CanReadFrame(p4CanBusA(), out); }
+
+// ─── 全局总开关（Master Kill）──────────────────────────────────────────
+// p4CanSendFrame / p4CanSendB 是板子所有注入帧的唯一出口；这里拦一道，
+// 不用逐个改几十个功能模块。ON 时：帧不出控制器、计入 TxRejected、
+// 诊断记一条 INVALID_STATE，Wi-Fi/网页/接收解析不受影响。
+// 标志的 NVS 加载/保存在 web_api.h（p4MasterKillLoad / p4MasterKillSave）。
+static volatile bool p4MasterKill = false;
+static volatile bool p4MasterKillPersisted = false;
+static volatile uint32_t p4MasterKillBlocked = 0;
+static volatile uint32_t p4MasterKillLastId = 0;
+static volatile int8_t p4MasterKillLastBus = -1;
+
+static inline void p4MasterKillReject(uint8_t bus, uint32_t canId, const uint8_t *data,
+                                      uint8_t dlc, uint8_t source) {
+  __atomic_add_fetch(&p4MasterKillBlocked, 1U, __ATOMIC_RELAXED);
+  __atomic_store_n(&p4MasterKillLastId, canId & 0x1fffffffUL, __ATOMIC_RELAXED);
+  p4MasterKillLastBus = bus < P4_CAN_COUNT ? static_cast<int8_t>(bus) : static_cast<int8_t>(-1);
+  twai_message_t rejectedDiag = {};
+  rejectedDiag.identifier = canId & 0x1fffffffUL;
+  rejectedDiag.extd = (canId & 0x80000000UL) != 0;
+  rejectedDiag.rtr = (canId & 0x40000000UL) != 0;
+  rejectedDiag.data_length_code = dlc;
+  if (data && !rejectedDiag.rtr) memcpy(rejectedDiag.data, data, dlc);
+  P4_CAN_DIAG_TX(bus, &rejectedDiag, ESP_ERR_INVALID_STATE, false, source);
+  if (bus < P4_CAN_COUNT) __atomic_add_fetch(&p4CanTxRejected[bus], 1U, __ATOMIC_RELAXED);
+}
+
 static esp_err_t p4CanSendFrame(const CanFrame *in, uint8_t source = 0u) {
   (void)source;
   if (!in || in->can_dlc > 8 || (in->can_id & 0x20000000UL)) return ESP_ERR_INVALID_ARG;
   const uint8_t bus = in->bus == 0xff ? p4CanBusA() : in->bus;
+  if (p4MasterKill) {
+    p4MasterKillReject(bus, in->can_id, in->data, in->can_dlc, source);
+    return ESP_ERR_INVALID_STATE;
+  }
   if (bus >= P4_CAN_COUNT || !p4CanHandles[bus] || !p4CanAllRunning()) {
     if (in->can_id == 0x3FDu && in->can_dlc == 8u) {
       twai_message_t rejected = {};
@@ -278,6 +309,11 @@ static esp_err_t p4CanSendB(const twai_message_t *f, TickType_t wait = 0, uint8_
   const uint8_t bus = p4CanBusB();
   if (!f || f->data_length_code > 8 || f->identifier > (f->extd ? 0x1fffffffUL : 0x7ffUL)) {
     return ESP_ERR_INVALID_ARG;
+  }
+  if (p4MasterKill) {
+    const uint32_t canId = f->identifier | (f->extd ? 0x80000000UL : 0) | (f->rtr ? 0x40000000UL : 0);
+    p4MasterKillReject(bus, canId, f->data, f->data_length_code, source);
+    return ESP_ERR_INVALID_STATE;
   }
   // YL R79 depends on VEHICLE transport and PARTY state, not additional BODY.
   // Only the explicit guarded priority route gets this exception. Ordinary

@@ -1,5 +1,6 @@
 #pragma once
 #include "gear_shift_pure.h"
+#include "gear_shift_policy_pure.h"
 #include "gear_hint_display_runtime.h"
 // Application provides the native three-controller CAN transport.
 
@@ -26,8 +27,28 @@ static gearhintv12live::BrakeSteeringTracker gearShiftBrakeSteeringTracker;
 static gearhintv12live::RadarSteeringTracker gearShiftRadarSteeringTracker;
 static gearhintv12live::PrearmResult gearShiftLastPrearm;
 static uint32_t gearShiftLastPrearmMs = 0;
+static gearhintv12live::Inputs gearShiftLastInputs;
 
-static inline void gearShiftSerializeConfig(const gearshift::Config &c, uint8_t out[22]) {
+// P-gear physical brake-light sync. The CAN shift request must not fire on the
+// pedal micro-switch edge alone: hydraulics (and the body-controller brake lamp)
+// lag the switch by tens of ms, and firing early makes the request fail.
+struct ParkBrakeLightSync {
+  uint32_t activeEpoch = 0;
+  uint32_t pressStartMs = 0;
+  int initialLamp = -1;
+  bool armed = false;
+  bool fired = false;
+  void reset() {
+    activeEpoch = 0;
+    pressStartMs = 0;
+    initialLamp = -1;
+    armed = false;
+    fired = false;
+  }
+};
+static ParkBrakeLightSync gearShiftParkBrakeSync;
+
+static inline void gearShiftSerializeConfig(const gearshift::Config &c, uint8_t out[26]) {
   gearshift::serializeConfig(c, out);
 }
 static inline bool gearShiftDeserializeConfig(const uint8_t *in, size_t length, gearshift::Config &c) {
@@ -38,24 +59,25 @@ static inline void gearShiftConfigLoad() {
   Preferences prefs;
   const bool opened = prefs.begin("features", true);
   const bool present = opened && prefs.isKey("autoShiftCfg");
-  uint8_t bytes[22] = {};
+  uint8_t bytes[26] = {};
   const size_t length = opened && present ? prefs.getBytesLength("autoShiftCfg") : 0;
-  const bool read = present && (length == 16 || length == 18 || length == 20 || length == 22) &&
+  const bool read = present && (length == 16 || length == 18 || length == 20 ||
+      length == 22 || length == 26 || length == 28) &&
       prefs.getBytes("autoShiftCfg", bytes, sizeof(bytes)) == length;
   gearShiftConfigReadOk = opened && (!present || (read && gearShiftDeserializeConfig(bytes, length, loaded)));
   prefs.end();
   if (!gearShiftConfigReadOk) loaded.enabled = false;
   portENTER_CRITICAL(&gearShiftMux);
   gearShiftConfig = loaded;
-  if (!gearShiftConfigReadOk) gearShiftEngine.reset();
+  if (!gearShiftConfigReadOk) { gearShiftEngine.reset(); gearShiftParkBrakeSync.reset(); }
   portEXIT_CRITICAL(&gearShiftMux);
 }
 static inline bool gearShiftConfigSave(const gearshift::Config &candidate) {
   if (!gearshift::configValid(candidate)) return false;
   GearShiftBarrierGuard barrier(pdMS_TO_TICKS(100));if(!barrier.held)return false;
-  uint8_t bytes[22];
+  uint8_t bytes[26];
   gearShiftSerializeConfig(candidate, bytes);
-  uint8_t expected[22];memcpy(expected,bytes,sizeof(bytes));
+  uint8_t expected[26];memcpy(expected,bytes,sizeof(bytes));
   Preferences prefs;
   if (!prefs.begin("features", false)) return false;
   const size_t written = prefs.putBytes("autoShiftCfg", bytes, sizeof(bytes));
@@ -66,13 +88,14 @@ static inline bool gearShiftConfigSave(const gearshift::Config &candidate) {
   if (!ok) return false;
   gearShiftConfigReadOk = true;
   portENTER_CRITICAL(&gearShiftMux);
-  uint8_t previous[22];
+  uint8_t previous[26];
   gearShiftSerializeConfig(gearShiftConfig, previous);
   if (memcmp(previous, bytes, sizeof(bytes)) != 0) {
     gearShiftPrearmTracker.reset();
     gearShiftBrakeSteeringTracker.reset();
     gearShiftRadarSteeringTracker.reset();
     gearShiftLastPrearm = {};
+    gearShiftParkBrakeSync.reset();
   }
   gearShiftConfig = candidate;
   // Do not clear ExecutionEngine here: disable/re-enable must not bypass the
@@ -95,6 +118,7 @@ static inline gearshift::SafetyInputs gearShiftSafetyFromInputs(
   out.gear = in.gear;
   out.driverBrake = in.driverBrake;
   out.brakeApply = in.brakeApply;
+  out.brakeLamp = in.brakeLamp;
   out.accelerator = in.accelRaw;
   out.speedCentiKph = in.speedCentiKph;
   const auto &speed = in.tracks[gearhintv12live::Speed];
@@ -112,7 +136,7 @@ static inline gearshift::SafetyInputs gearShiftSafetyFromInputs(
   if (!gearhintv12live::freshTrack(in.tracks[gearhintv12live::Gear], now))
     out.gear = out.accelerator = -1;
   if (!gearhintv12live::freshTrack(in.tracks[gearhintv12live::Brake], now))
-    out.driverBrake = out.brakeApply = -1;
+    out.driverBrake = out.brakeApply = out.brakeLamp = -1;
   if (!gearhintv12live::freshTrack(in.tracks[gearhintv12live::LeftDoors], now))
     out.leftFront = out.leftRear = -1;
   if (!gearhintv12live::freshTrack(in.tracks[gearhintv12live::RightDoors], now))
@@ -150,7 +174,9 @@ static inline gearshift::Decision gearShiftDecisionSnapshot(
   // No radar scan or candidate/steering evaluation above the hard limit.
   auto in=live.inputs(speedBus,now,false);
   liveInputs=in;
-  safety=gearShiftSafetyFromInputs(in,now,activeVehicleProfile != VEHICLE_MODEL_Y_JUNIPER);
+  // Adopt Model Y Juniper brake policy across all profiles: driverBrake==2 is the
+  // sole hard interlock, brakeApply is purely diagnostic and does not gate execution.
+  safety=gearShiftSafetyFromInputs(in,now,false);
   const bool speedCut=gearhintv12live::hardSpeedCut(in,now,cfg.hardCutSpeedKph);
   live.setDecisionSpeedCut(speedCut || !safety.speedValid);
   if(speedCut || !profileAvailable || !safety.speedValid) {
@@ -168,9 +194,11 @@ static inline gearshift::Decision gearShiftDecisionSnapshot(
   liveCfg.cooldownMs=cfg.cooldownMs; liveCfg.pConfirmDeg=cfg.parkConfirmDeg;
   liveCfg.drConfirmDeg=cfg.driveReverseConfirmDeg; liveCfg.obstacleDeg=cfg.obstacleConfirmDeg;
   liveCfg.obstacleThresholdCm=cfg.obstacleThresholdCm;
-  // The 2021 Model Y field observation maps negative relative motion to left.
-  // Juniper has not been calibrated, so its P selector remains display-only.
-  liveCfg.parkSteeringCalibrated=activeVehicleProfile==VEHICLE_MODEL_Y_LEGACY;
+  liveCfg.parkSideThresholdCm=cfg.parkSideThresholdCm; liveCfg.parkRearDeltaCm=cfg.parkRearDeltaCm;
+  const bool juniperProfile=activeVehicleProfile==VEHICLE_MODEL_Y_JUNIPER;
+  const bool vehiclePairOnly=gearShiftVehiclePairOnly(juniperProfile,cfg.protocol);
+  liveCfg.parkSteeringCalibrated=gearShiftParkSteeringCalibrated(
+      juniperProfile,activeVehicleProfile==VEHICLE_MODEL_Y_LEGACY,cfg.protocol);
   liveCfg.parkSteeringLeftIsNegative=true;
   gearhint::HintResult pair;
   if(cfg.protocol!=gearshift::Protocol::V12)
@@ -182,10 +210,10 @@ static inline gearshift::Decision gearShiftDecisionSnapshot(
     visionProposal.reason=gearhintv12live::Reason::CandidateReady;
     visionProposal.rule="V13V14_PAIR";
   }
-  const bool visionSelected=cfg.protocol==gearshift::Protocol::V13V14 ||
+  const bool visionSelected=vehiclePairOnly||
       (cfg.protocol==gearshift::Protocol::Auto&&visionProposal.candidate!=gearhintv12live::Candidate::None&&
        !gearhintv12live::sameGear(visionProposal.candidate,in.gear));
-  if(cfg.protocol==gearshift::Protocol::Auto&&visionSelected) {
+  if(cfg.protocol==gearshift::Protocol::Auto&&visionSelected&&!vehiclePairOnly) {
     auto radar=in.front.valid&&in.rear.valid?gearhintv12live::propose(in,liveCfg):gearhintv12live::Proposal{};
     if(gearhintv12live::sameGear(radar.candidate,in.gear)) radar={};
     if(radar.candidate!=gearhintv12live::Candidate::None&&radar.candidate!=visionProposal.candidate) {
@@ -229,6 +257,10 @@ static inline void gearShiftServiceTick() {
   portENTER_CRITICAL(&gearHintDisplayMux);
   portENTER_CRITICAL(&gearShiftMux);
   cfg = gearShiftConfig;
+  // Juniper hardware must use the V13/V14 0x678 encoder; AUTO must not fall
+  // back to V12 merely because a 0x229 template happened to be observed first.
+  cfg.protocol = gearShiftEffectiveProtocol(
+      activeVehicleProfile == VEHICLE_MODEL_Y_JUNIPER, cfg.protocol);
   templates = gearShiftTemplateObserver;
   profileAvailable = gearShiftProfileAvailable(cfg);
   gearhintv12live::PrearmResult prearm;
@@ -238,14 +270,54 @@ static inline void gearShiftServiceTick() {
   gearShiftLastPrearmMs = now;
   if(prearm.speedCut) nextServiceMs = now + 100;
   const bool brakePressed = safety.driverBrake == 2;
-  safety.brakeEdge = gearShiftBrakeEpochTracker.update(
+  const bool physicalBrakeEdge = gearShiftBrakeEpochTracker.update(
       brakePressed, safety.driverBrake == 1 || safety.driverBrake == 2);
+  // Real physical brake lamp from the body bus (0x3E2 / 0x3E3 brakeLightStatus).
+  // Unknown (-1) when the frame has not been seen within 1 s.
+  const BrakeLightObserver brakeLightCopy = gearShiftBrakeLightObserver;
+  const bool brakeLightFresh = brakeLightCopy.seen &&
+      static_cast<uint32_t>(now - brakeLightCopy.observedMs) < 1000;
+  safety.brakeLamp = brakeLightFresh ? (brakeLightCopy.status == 1 ? 1 : 0) : -1;
+  liveInputs.brakeLamp = safety.brakeLamp;
+  safety.brakeEdge = physicalBrakeEdge;
   safety.brakeEpoch = gearShiftBrakeEpochTracker.epoch();
   safety.brakeEpochValid = gearShiftBrakeEpochTracker.armed(brakePressed);
+
+  // P-gear: the CAN request fires when the real brake lamp turns on, not on the
+  // pedal micro-switch edge. An AutoHold press starts with the lamp already ON,
+  // so that case waits 150 ms for hydraulic pressure instead of a 0->1 edge.
+  if (liveInputs.gear == 1) {
+    if (physicalBrakeEdge) {
+      gearShiftParkBrakeSync.activeEpoch = safety.brakeEpoch;
+      gearShiftParkBrakeSync.pressStartMs = now;
+      gearShiftParkBrakeSync.initialLamp = safety.brakeLamp;
+      gearShiftParkBrakeSync.armed = true;
+      gearShiftParkBrakeSync.fired = false;
+      safety.brakeEdge = false;
+    } else if (brakePressed && gearShiftParkBrakeSync.armed &&
+               !gearShiftParkBrakeSync.fired &&
+               safety.brakeEpoch == gearShiftParkBrakeSync.activeEpoch) {
+      bool trigger = false;
+      if (gearShiftParkBrakeSync.initialLamp <= 0) {
+        if (safety.brakeLamp == 1) trigger = true;
+      } else if (static_cast<uint32_t>(now - gearShiftParkBrakeSync.pressStartMs) >= 150) {
+        trigger = true;
+      }
+      if (trigger) {
+        gearShiftParkBrakeSync.fired = true;
+        safety.brakeEdge = true;
+      }
+    }
+  } else {
+    gearShiftParkBrakeSync.reset();
+  }
+  if (!brakePressed) gearShiftParkBrakeSync.reset();
   // D/R radar steering confirmation is brake-first. A ready radar candidate
   // on the edge locks radar priority; relative wheel motion then executes.
   bool radarPriority=false;
-  if(cfg.requireSteering&&liveInputs.gear!=1&&!prearm.speedCut&&profileAvailable) {
+  const bool juniperVehiclePair=gearShiftVehiclePairOnly(
+      activeVehicleProfile==VEHICLE_MODEL_Y_JUNIPER,cfg.protocol);
+  if(cfg.requireSteering&&!juniperVehiclePair&&liveInputs.gear!=1&&!prearm.speedCut&&profileAvailable) {
     gearhintv12live::Config liveCfg;
     liveCfg.requireSeatbelt=cfg.requireSeatbelt; liveCfg.requireSteering=cfg.requireSteering;
     liveCfg.steeringFallback=cfg.steeringFallback; liveCfg.parkSteeringFallback=cfg.parkSteeringFallback;
@@ -253,8 +325,9 @@ static inline void gearShiftServiceTick() {
     liveCfg.cooldownMs=cfg.cooldownMs; liveCfg.pConfirmDeg=cfg.parkConfirmDeg;
     liveCfg.drConfirmDeg=cfg.driveReverseConfirmDeg; liveCfg.obstacleDeg=cfg.obstacleConfirmDeg;
     liveCfg.obstacleThresholdCm=cfg.obstacleThresholdCm;
+    liveCfg.parkSideThresholdCm=cfg.parkSideThresholdCm; liveCfg.parkRearDeltaCm=cfg.parkRearDeltaCm;
     auto radar=gearShiftRadarSteeringTracker.update(liveInputs,now,liveCfg,
-        safety.brakeEpoch,safety.brakeEdge,safety.brakeEpochValid,
+        safety.brakeEpoch,physicalBrakeEdge,safety.brakeEpochValid,
         prearm.ready&&prearm.source==gearhintv12live::CandidateSource::Radar,
         prearm.candidate);
     if(radar.radarPriority) {
@@ -277,14 +350,17 @@ static inline void gearShiftServiceTick() {
       gearhintv12live::Config liveCfg;
       liveCfg.requireSeatbelt=cfg.requireSeatbelt; liveCfg.requireSteering=cfg.requireSteering;
       liveCfg.steeringFallback=cfg.steeringFallback; liveCfg.parkSteeringFallback=cfg.parkSteeringFallback;
-      liveCfg.parkSteeringCalibrated=activeVehicleProfile==VEHICLE_MODEL_Y_LEGACY;
+      liveCfg.parkSteeringCalibrated=gearShiftParkSteeringCalibrated(
+          activeVehicleProfile==VEHICLE_MODEL_Y_JUNIPER,
+          activeVehicleProfile==VEHICLE_MODEL_Y_LEGACY,cfg.protocol);
       liveCfg.parkSteeringLeftIsNegative=true;
       liveCfg.maxSpeedKph=cfg.maxSpeedKph; liveCfg.hardCutSpeedKph=cfg.hardCutSpeedKph;
       liveCfg.cooldownMs=cfg.cooldownMs; liveCfg.pConfirmDeg=cfg.parkConfirmDeg;
       liveCfg.drConfirmDeg=cfg.driveReverseConfirmDeg; liveCfg.obstacleDeg=cfg.obstacleConfirmDeg;
       liveCfg.obstacleThresholdCm=cfg.obstacleThresholdCm;
+      liveCfg.parkSideThresholdCm=cfg.parkSideThresholdCm; liveCfg.parkRearDeltaCm=cfg.parkRearDeltaCm;
       auto manual=gearShiftBrakeSteeringTracker.update(liveInputs,now,liveCfg,
-          safety.brakeEpoch,safety.brakeEdge,safety.brakeEpochValid);
+          safety.brakeEpoch,physicalBrakeEdge,safety.brakeEpochValid);
       prearm=manual;
       if(manual.ready) {
         decision.valid=true;
@@ -298,6 +374,7 @@ static inline void gearShiftServiceTick() {
   action = gearShiftEngine.service(now, profileAvailable, safety, cfg,
                                    decision, templates);
   gearShiftLastPrearm = prearm;
+  gearShiftLastInputs = liveInputs;
   engineState = gearShiftEngine.state;
   gearShiftLastDeny = action.reason;
   if(prearm.speedCut) gearShiftLastDeny = gearshift::Deny::HardSpeedCut;

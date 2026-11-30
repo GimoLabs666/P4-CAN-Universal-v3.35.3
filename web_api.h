@@ -1,4 +1,5 @@
 #include "r79_timing_web.h"
+#include "lighting/lighting_web.h"
 #pragma once
 #include "can_error_diag_macros.h"
 #include <stdarg.h>
@@ -448,6 +449,7 @@ static String summonStatsToJson() {
   jw.boolean("tlsscClearPending", tlsscClear);
   jw.u32("tlsscClearTxOk", (uint32_t)(tlsscClearOk));
   jw.u32("tlsscClearTxFail", (uint32_t)(tlsscClearFail));
+  jw.u32("tlsscSummonShed", (uint32_t)(tlsscSummonShed));
   jw.boolean("roadContextValid", roadValid);
   jw.boolean("roadContextFresh", roadFresh);
   jw.u32("roadContextAgeMs", (uint32_t)(roadAge));
@@ -943,6 +945,9 @@ static String r79StatsToJson() {
   bool hw3Enabled;
   uint8_t stockBit47;
   uint16_t mode1Delay;
+  uint8_t transportMode;
+  bool mode2Reinject;
+  uint16_t mode2Delay;
   uint32_t bit43Rx0, bit43Rx1, bit43Changes;
   uint32_t rx, txOk, txFail, fastAttempts, fastOk, fastFail;
   uint32_t periodicOk, periodicFail, quietArm, quietFire, quietGuard;
@@ -952,6 +957,9 @@ static String r79StatsToJson() {
   mode1WaitMode = r79Mode1WaitModeSanitizePure(r79Mode1TxWaitMode);
   mode1Reinject = r79Mode1ReinjectEnabled;
   mode1Delay = r79FixedQuietDelaySanitizePure(r79Mode1DelayMs);
+  transportMode = r79ModeSanitizePure(r79TransportMode);
+  mode2Reinject = r79Mode2ReinjectEnabled;
+  mode2Delay = r79Mode2DelaySanitizePure(r79Mode2DelayMs);
   hw3Enabled = r79Hw3Enabled;
   stockBit47 = (r79LabLastStockRaw[5] >> 7) & 1u;
   stockValid = r79LabStockValid;
@@ -982,10 +990,14 @@ static String r79StatsToJson() {
   s.reserve(760);
   JsonWriterArduino jw(s);
   jw.boolean("fixedPolicy", true);
-  jw.u32("mode", 1u);
-  jw.string("modeName", "Mode 1");
-  jw.string("transport", mode1WaitMode == R79_MODE1_FAST_ECHO_PURE
-      ? "D9_MUX1_FAST_ECHO_0MS" : "D9_MUX1_2MS_WAIT");
+  jw.u32("mode", transportMode);
+  jw.string("modeName", transportMode == R79_MODE_2_PURE ? "Mode 2" : "Mode 1");
+  jw.string("transport", transportMode == R79_MODE_2_PURE
+      ? "MODE2_DELAY_REINJECT" : (mode1WaitMode == R79_MODE1_FAST_ECHO_PURE
+      ? "D9_MUX1_FAST_ECHO_0MS" : "D9_MUX1_2MS_WAIT"));
+  jw.u32("transportMode", transportMode);
+  jw.boolean("mode2ReinjectEnabled", mode2Reinject);
+  jw.u32("mode2DelayMs", mode2Delay);
   if (mode1Reinject) {
     String periodic = "MUX2_PLUS_";
     periodic += (unsigned int)mode1Delay;
@@ -2268,10 +2280,33 @@ static bool wifiApActivate(const String &requestedSsid, const String &requestedP
   return true;
 }
 
+// ─── 全局总开关（Master Kill）持久化 ─────────────────────────────────────
+// 标志本身与拦截逻辑在 p4_can.h；这里只负责 NVS 读写和「P 挡驻车」钩子。
+static bool p4MasterKillLoad() {
+  Preferences p;
+  if (!p.begin("master", true)) { p4MasterKillPersisted = false; return false; }
+  p4MasterKill = p.getBool("kill", false);
+  p.end();
+  p4MasterKillPersisted = true;
+  return true;
+}
+static bool p4MasterKillSave(bool kill) {
+  Preferences p;
+  if (!p.begin("master", false)) { p4MasterKillPersisted = false; return false; }
+  const bool ok = p.putBool("kill", kill);
+  p.end();
+  p4MasterKillPersisted = ok;
+  return ok;
+}
+// 供 p4_uplink.h 的重试退避使用：车在 P 挡（vehicle_logic.h 的 gateParked）视为驻车。
+static bool p4UpVehicleParked() { return gateParked; }
+
 // Called from setup before the web/BLE/USB writer tasks are launched. These
 // boot messages therefore cannot interleave with the USB CAN capture protocol.
 static void wifiApBootStart() {
   p4UpLoad();
+  p4MasterKillLoad();
+  if (p4MasterKill) Serial.println("[P4-CAN] MASTER KILL is ON (NVS): all injected CAN frames will be blocked");
   Serial.println("[P4-CAN WiFi] Starting ESP-Hosted C6...");
   bool ready = p4NetworkBeginWifi();
   if (ready) {
@@ -3807,6 +3842,8 @@ static void httpFeatureBanned() {
     return;
   }
   featureCfgRuntimeRestore(next);
+  // Banned Car off must also disarm the online 0x331 echo path.
+  if (!enabled) (void)serviceSettingsSetRestore(false);
   server.send(200, "application/json", v3FeaturePolicyJson());
 }
 
@@ -3827,7 +3864,45 @@ static void httpFeatureTlsscRestore() {
     return;
   }
   featureCfgRuntimeRestore(next);
+  // Upstream semantics: the switch owns chinaRestore (service_settings.h), which is
+  // the only flag that actually drives the live 0x331 read-modify-resend echo.
+  if (!serviceSettingsSetRestore(enabled)) {
+    server.send(503, "application/json", "{\"ok\":false,\"error\":\"restore-echo-not-persisted\"}");
+    return;
+  }
   server.send(200, "application/json", v3FeaturePolicyJson());
+}
+
+// ─── /api/features/master ─────────────────────────────────────────────
+// GET  → 当前状态；POST ?kill=0|1 → 切换并写 NVS。不受 lab 开关门控：
+// 否则「实验功能」关掉后总开关一旦 ON 就没有入口能再关回来。
+static String p4MasterKillJson() {
+  uint32_t acc = 0, rej = 0;
+  for (int b = 0; b < P4_CAN_COUNT; b++) { acc += p4CanTxAccepted[b]; rej += p4CanTxRejected[b]; }
+  String j = "{\"ok\":true,\"kill\":"; j += p4MasterKill ? "true" : "false";
+  j += ",\"persisted\":"; j += p4MasterKillPersisted ? "true" : "false";
+  j += ",\"blockedTotal\":"; j += (unsigned long)p4MasterKillBlocked;
+  j += ",\"lastBlockedId\":"; j += (unsigned long)p4MasterKillLastId;
+  j += ",\"lastBlockedBus\":"; j += String((int)p4MasterKillLastBus);
+  j += ",\"txAccepted\":"; j += (unsigned long)acc;
+  j += ",\"txRejected\":"; j += (unsigned long)rej;
+  j += "}";
+  return j;
+}
+static void httpFeatureMasterGet() { server.send(200, "application/json", p4MasterKillJson()); }
+static void httpFeatureMasterSet() {
+  bool kill;
+  if (!httpBoolArg("kill", kill)) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid kill\"}");
+    return;
+  }
+  if (!p4MasterKillSave(kill)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}");
+    return;
+  }
+  p4MasterKill = kill;
+  Serial.printf("[P4-CAN] MASTER KILL %s via web\n", kill ? "ON" : "OFF");
+  server.send(200, "application/json", p4MasterKillJson());
 }
 
 static void httpFeatureLab() {
@@ -5539,15 +5614,9 @@ static void httpR79ApControlUpdate() {
 
 static void httpR79Stats() { server.send(200, "application/json", r79StatsToJson()); }
 static void httpR79Update() {
-  if (server.hasArg("mode") || server.hasArg("mode2Reinject") ||
-      server.hasArg("mode2DelayMs")) {
-    server.send(400, "application/json", "{\"ok\":false,\"error\":\"r79-mode-fixed-to-1\"}");
-    return;
-  }
-
   if (server.hasArg("hw3Enabled")) {
     // One scalar transaction; do not partially commit a mixed settings request.
-    if (server.hasArg("mode") || server.hasArg("bit18Mode") ||
+    if (server.hasArg("transportMode") || server.hasArg("bit18Mode") ||
         server.hasArg("mode1TxWaitMode") || server.hasArg("mode1Reinject") ||
         server.hasArg("mode1DelayMs") || server.hasArg("mode2Reinject") ||
         server.hasArg("mode2DelayMs")) {
@@ -5574,18 +5643,25 @@ static void httpR79Update() {
   const bool hasMode1Wait = server.hasArg("mode1TxWaitMode");
   const bool hasMode1Reinject = server.hasArg("mode1Reinject");
   const bool hasMode1Delay = server.hasArg("mode1DelayMs");
-  if (!hasBit18 && !hasMode1Wait && !hasMode1Reinject && !hasMode1Delay) {
+  const bool hasMode = server.hasArg("transportMode");
+  const bool hasMode2Reinject = server.hasArg("mode2Reinject");
+  const bool hasMode2Delay = server.hasArg("mode2DelayMs");
+  if (!hasBit18 && !hasMode1Wait && !hasMode1Reinject && !hasMode1Delay &&
+      !hasMode && !hasMode2Reinject && !hasMode2Delay) {
     server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing-r79-setting\"}");
     return;
   }
-  uint8_t nextBit18, nextMode1Wait;
+  uint8_t nextBit18, nextMode1Wait, nextMode, nextMode2Reinject;
   bool nextMode1Reinject;
-  uint16_t nextMode1Delay;
+  uint16_t nextMode1Delay, nextMode2Delay;
   portENTER_CRITICAL(&r79LabMux);
   nextBit18 = r79Bit18Policy;
   nextMode1Wait = r79Mode1TxWaitMode;
   nextMode1Reinject = r79Mode1ReinjectEnabled;
   nextMode1Delay = r79Mode1DelayMs;
+  nextMode = r79TransportMode;
+  nextMode2Reinject = r79Mode2ReinjectEnabled ? 1u : 0u;
+  nextMode2Delay = r79Mode2DelayMs;
   portEXIT_CRITICAL(&r79LabMux);
   if (hasBit18) {
     const String raw = server.arg("bit18Mode");
@@ -5621,6 +5697,31 @@ static void httpR79Update() {
     }
     nextMode1Delay = raw;
   }
+  if (hasMode) {
+    const String raw = server.arg("transportMode");
+    if (raw != "1" && raw != "2") {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"transportMode-must-be-1-or-2\"}");
+      return;
+    }
+    nextMode = (uint8_t)raw.toInt();
+  }
+  if (hasMode2Reinject) {
+    const String raw = server.arg("mode2Reinject");
+    if (raw != "0" && raw != "1" && raw != "false" && raw != "true") {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"invalid-mode2Reinject\"}");
+      return;
+    }
+    nextMode2Reinject = httpBoolValue(raw, HttpBoolPolicy::LegacyOneTrue) ? 1u : 0u;
+  }
+  if (hasMode2Delay) {
+    const String rawText = server.arg("mode2DelayMs");
+    uint16_t raw = 0u;
+    if (!r79DelayTextParsePure(rawText.c_str(), R79_MODE2_DELAY_MAX_MS_PURE, raw)) {
+      server.send(400, "application/json", "{\"ok\":false,\"error\":\"mode2DelayMs-must-be-0-to-2000\"}");
+      return;
+    }
+    nextMode2Delay = raw;
+  }
   uint8_t currentBit18, currentMode1Wait;
   bool currentMode1Reinject;
   uint16_t currentMode1Delay;
@@ -5638,8 +5739,9 @@ static void httpR79Update() {
   const bool disablingMode1Reinject =
       currentMode1Reinject && !nextMode1Reinject;
 
-  const R79CfgSnapshot next = {nextBit18, nextMode1Wait,
-      nextMode1Reinject, nextMode1Delay};
+  const R79CfgSnapshot next = {nextBit18, nextMode, nextMode1Wait,
+      nextMode1Reinject, nextMode1Delay, nextMode2Reinject != 0u,
+      nextMode2Delay};
   if (!r79CfgPersistCandidate(next)) {
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"Settings could not be saved\"}"); return;
   }
@@ -5649,7 +5751,11 @@ static void httpR79Update() {
   r79Mode1TxWaitMode = r79Mode1WaitModeSanitizePure(nextMode1Wait);
   r79Mode1ReinjectEnabled = nextMode1Reinject;
   r79Mode1DelayMs = r79FixedQuietDelaySanitizePure(nextMode1Delay);
+  r79TransportMode = r79ModeSanitizePure(nextMode);
+  r79Mode2ReinjectEnabled = nextMode2Reinject != 0u;
+  r79Mode2DelayMs = r79Mode2DelaySanitizePure(nextMode2Delay);
   r79FixedQuietState = {};
+  r79Mode2DelayedState = {};
   if (onlyMode1ReinjectChanged) {
     if (disablingMode1Reinject &&
         r79Mode1DisableCancelsRetryPure(
@@ -6191,6 +6297,14 @@ static String homeFastSnapshotToJson() {
     jw.u32("rangeAgeMs", batt.rangeValid ? (now - batt.lastRangeMs) : 999999UL);
     jw.string("hex292", hex292);
     jw.string("hex33A", hex33A);
+    // 电池温度：直接取 preheat 已经解析好的包平均（0x332 mux0 BMS_thermistorTAvg），
+    // 只读复用，不新增任何解析、不碰 BMS 帧。
+    {
+      PreheatRuntimeSnapshot ps = {};
+      preheatRuntimeSnapshot((uint32_t)millis(), ps);
+      jw.boolean("packValid", ps.packSeen);
+      jw.fixed("packTempC", ps.packAvgCx10, 1);
+    }
     jw.endObject();
   }
   jw.finish();
@@ -6914,8 +7028,8 @@ static void webTask(void *arg) {
   server.on("/update", HTTP_POST, httpOtaFinish, httpOtaUpload);
 
   if (!vehicleProfileSetupMode && !vehicleProfileNvsError) {
-    server.on("/api/lighting/stats",HTTP_GET,httpFfLightingStats);
-    server.on("/api/lighting/update",HTTP_POST,httpFfLightingUpdate);
+    server.on("/api/lighting/stats",HTTP_GET,httpLightingStats);
+    server.on("/api/lighting/update",HTTP_POST,httpLightingUpdate);
     server.on("/api/service-mode/stats",HTTP_GET,httpServiceSettingsStats);
     server.on("/api/service-mode/enter",HTTP_POST,httpServiceSettingsEnter);
     server.on("/api/service-mode/restore",HTTP_POST,httpServiceSettingsRestore);
@@ -6963,6 +7077,8 @@ static void webTask(void *arg) {
     server.on("/api/features/lab", HTTP_POST, httpFeatureLab);
     server.on("/api/features/banned", HTTP_POST, httpFeatureBanned);
     server.on("/api/features/tlssc-restore", HTTP_POST, httpFeatureTlsscRestore);
+    server.on("/api/features/master", HTTP_GET, httpFeatureMasterGet);
+    server.on("/api/features/master", HTTP_POST, httpFeatureMasterSet);
     server.on("/api/features/preheat", HTTP_POST, httpFeaturePreheat);
     server.on("/api/preheat/stats", HTTP_GET, httpPreheatStats);
     server.on("/api/preheat/set", HTTP_POST, httpPreheatSet);

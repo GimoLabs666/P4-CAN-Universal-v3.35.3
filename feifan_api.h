@@ -3,7 +3,7 @@
 #include "tsl_ble.h"
 #include "feifan_native.h"
 #include "feifan_service.h"
-#include "feifan_lighting.h"
+#include "lighting/lighting_runtime.h"
 #include "feifan_super3can.h"
 #include "feifan_eap_norestart.h"
 
@@ -277,7 +277,7 @@ static void httpFeifanStatus() {
   // 灯光功能（作者 v3.35.6 整页）：AP 手动远光 / 远光频闪 / 后雾灯频闪 /
   // 动态刹车灯。独立页读 /api/lighting/stats，这里同时带一份，方便单请求诊断。
   j += ",\"lighting\":";
-  j += ffLightingConfigJson();
+  j += lightingConfigJson();
   // TLSSC 免重启：缓存 0x331 + 每次上电补发，省掉「每轮上电重启车机」这一步。
   j += ",\"eapNr\":";
   j += feifanEapNrConfigJson();

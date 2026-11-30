@@ -278,15 +278,23 @@ struct R79TxDecisionPure {
 static inline R79TxDecisionPure r79TxDecisionPure(
     bool apActive, bool summonConfirmed,
     const R79ManualSuppressionPure &manual, bool allowManualDriving = false) {
-  R79TxDecisionPure r = {true, false, R79_TX_REASON_DEFAULT};
-  // AP reason wins if both flags are ever simultaneously present. This keeps
-  // AUTOSTEER/NOA telemetry honest and prevents stale Summon evidence from
-  // labeling an active AP session as SUMMON.
-  if (apActive) {
+  R79TxDecisionPure r = {false, false, R79_TX_REASON_DEFAULT};
+  // Summon takes precedence over the AP label. The vehicle mirrors an
+  // AP-active DAS state while a Summon session is live, so evaluating apActive
+  // first made the whole-session silence below unreachable and restored the
+  // 2 Hz 0x3FD echo the car reads as a driver grab. That aborts forward Summon
+  // (reverse keeps working because it does not check DAS authorization).
+  // Outside a confirmed Summon the AP label still wins as before.
+  if (apActive && !summonConfirmed) {
+    r.txEnabled = true;
     r.reason = R79_TX_REASON_AUTOPILOT;
     return r;
   }
+  // Summon owns the 0x3FD mux1 stream end-to-end. Echoing a modified duplicate
+  // while the car parks and reverses makes the vehicle read the takeover bits
+  // as a driver grab and abort the move, so stay silent for the whole session.
   if (summonConfirmed) {
+    r.txEnabled = false;
     r.reason = R79_TX_REASON_SUMMON;
     return r;
   }
@@ -296,6 +304,8 @@ static inline R79TxDecisionPure r79TxDecisionPure(
     r.reason = manual.gearRaw == TESLA_GEAR_R
         ? R79_TX_REASON_MANUAL_R
         : R79_TX_REASON_MANUAL_D;
+  } else {
+    r.txEnabled = allowManualDriving;
   }
   return r;
 }

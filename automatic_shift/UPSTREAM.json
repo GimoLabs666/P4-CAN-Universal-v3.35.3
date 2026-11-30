@@ -1,6 +1,14 @@
 {
   "repository": "https://github.com/kl79613/P4Can-automatic-shifting",
-  "commit": "c61c90dd40153b62271e524bcd354a75900e9749",
+  "commit": "f3a16437",
+  "commit_note": "2026-11-20 refactor: 移除绝对角度逻辑，恢复纯相对角度换挡（含 e5ff28a0 的驻车连发与 26 字节配置）",
+  "previous_commit": "c61c90dd40153b62271e524bcd354a75900e9749",
   "core_files_unmodified": true,
-  "adaptations": "Application TX barrier, recovery invalidation, persistent config namespace, runtime scheduling and UI integration."
+  "imported_files": [
+    "src/gear_shift_pure.h",
+    "src/gear_shift_policy_pure.h",
+    "src/gear_hint_v12_live_pure.h",
+    "firmware-reference/gear_hint_display_runtime.h"
+  ],
+  "adaptations": "Application TX barrier, recovery invalidation, persistent config namespace (features/autoShiftCfg), runtime scheduling and UI integration. Runtime merged from firmware-reference: ParkBrakeLightSync (body 0x3E2/0x3E3 brake lamp), Juniper protocol arbitration, park side/rear distance thresholds."
 }

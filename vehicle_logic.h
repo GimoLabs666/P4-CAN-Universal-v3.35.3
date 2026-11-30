@@ -66,6 +66,7 @@ static constexpr uint32_t R79_AP_DAS_FRESH_MS = 3000u;
 static portMUX_TYPE r79LabMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t r79Bit18Policy = R79_BIT18_DEFAULT_PURE;
 static volatile bool r79Hw3Enabled = false;
+static volatile uint8_t r79TransportMode = R79_MODE_DEFAULT_PURE;
 static volatile bool visionControlRequestDisabledState = false;
 static volatile uint8_t visionControlBus = VISION_CONTROL_CHASSIS_PURE;
 static VisionControlStockPure visionControlStock[2] = {};
@@ -78,6 +79,8 @@ static volatile uint8_t r79Mode1TxWaitMode = R79_MODE1_WAIT_DEFAULT_PURE;
 static volatile bool r79Mode1ReinjectEnabled = true;
 static volatile uint32_t r79Mode1PostMux2Generation = 1u;
 static volatile uint16_t r79Mode1DelayMs = R79_FIXED_QUIET_DELAY_MS_PURE;
+static volatile bool r79Mode2ReinjectEnabled = false;
+static volatile uint16_t r79Mode2DelayMs = R79_MODE2_DELAY_DEFAULT_MS_PURE;
 // Production DMS bit43 policy is owned by NagConfig. These counters are kept
 // separate from R79 so a best-effort DMS-only fallback cannot affect R79
 // deadlines, retry accounting, or last-success timestamps.
@@ -106,6 +109,7 @@ static volatile uint32_t r79EmergencyQueueFlushCount = 0;
 static volatile uint32_t r79FlushTriggeredRetryOk = 0;
 static volatile uint32_t r79FlushTriggeredRetryFail = 0;
 static R79FixedQuietStatePure r79FixedQuietState = {};
+static R79Mode2DelayedStatePure r79Mode2DelayedState = {};
 static volatile uint32_t r79QuietArmCount = 0;
 static volatile uint32_t r79QuietFireCount = 0;
 static volatile uint32_t r79QuietGuardSkip = 0;
@@ -130,6 +134,9 @@ static bool r79LabTransmitShadow(const uint8_t *stock, uint8_t txKind,
 static bool r79FixedFastEcho(const twai_message_t &src);
 static void r79FixedObserveStock(uint8_t mux, uint32_t nowMs);
 static void r79FixedTick();
+static void r79Mode2Tick();
+static bool r79Mode2FastEcho(const twai_message_t &src);
+static void r79Mode2ObserveStock(uint8_t mux, uint32_t nowMs);
 static bool r79ProcessStockFrame(const twai_message_t &src, uint8_t mux,
                                  uint32_t nowMs);
 static void r79TransportTick();
@@ -269,13 +276,8 @@ static bool isaSuppressionControlActive() {
       apValid && apActive;
 }
 
-static bool r79DmsControlActive() {
-  bool apValid, apActive;
-  nagApGateSnapshot(apValid, apActive);
-  return driverMonitoringDisablePolicyActivePure(
-      driverMonitoringControlSnapshot(), activeProfileDmsNagSupported(),
-      apValid, apActive);
-}
+// 定义放在 gateParked / gateSummoning 之后（见下方 refreshSummonDerivedStateLocked 之前）。
+static bool r79DmsControlActive();
 
 static inline bool r79DmsApplyFinal(uint8_t *data) {
   return r79DmsApplyFinalOverlayPure(data, r79DmsControlActive());
@@ -368,6 +370,8 @@ static volatile bool tlsscInjectedActive = false;
 static volatile bool tlsscClearPending = false;
 static volatile uint32_t tlsscClearTxOk = 0;
 static volatile uint32_t tlsscClearTxFail = 0;
+// 召唤会话期间被拦下的 0x3FD mux0 注入次数（含清除帧），仅供诊断。
+static volatile uint32_t tlsscSummonShed = 0;
 
 // TLSSC green-light causal experiments (0x25D APP_trafficControl, Party CAN).
 // RAM-only by design: mode always boots OFF and is forced OFF when LAB is disabled.
@@ -427,6 +431,24 @@ static bool autoBlinkerNOAGateOpen(uint32_t now, uint32_t* ageOut = nullptr) {
 }
 static volatile bool gateParked    = true;
 static volatile bool gateSummoning = false;
+
+static bool r79DmsControlActive() {
+  bool apValid, apActive;
+  nagApGateSnapshot(apValid, apActive);
+  // 召唤会话期间 DMS 抑制整体不工作：既不叠加到 R79 帧，也不走
+  // r79DmsOnlyTransmit() 单独克隆 0x3FD mux1。召唤期 DAS 报 AP 激活，
+  // 否则 DMS-only 路径会绕过 R79 的召唤门继续往 0x3FD 灌 cabin-camera
+  // 位，车把它读成"驾驶员在场/干预"，随即以"巡航控制已禁用"中止召唤。
+  // 实车 A/B（2026-11-30）：DMS 抑制开 → 召唤不动；关 → 召唤正常。
+  bool summonConfirmed;
+  portENTER_CRITICAL(&stateMux);
+  summonConfirmed = gateSummoning || gateParked;
+  portEXIT_CRITICAL(&stateMux);
+  if (summonConfirmed) return false;
+  return driverMonitoringDisablePolicyActivePure(
+      driverMonitoringControlSnapshot(), activeProfileDmsNagSupported(),
+      apValid, apActive);
+}
 static volatile bool sprSeen  = false;
 static volatile bool lastAca  = false;
 static volatile bool acaValid = false;
@@ -4184,7 +4206,13 @@ static bool r79FastReactiveGateOpen(uint8_t *diagnosticReason) {
   R79ManualSuppressionPure manual = {};
   portENTER_CRITICAL(&stateMux);
   apActive = dasStateApActivePure(dasAutopilotStateValid, dasAutopilotState4);
-  summonConfirmed = gateSummoning;
+  // This car never raises 0x3F8 SPR during a real Summon (sprRaw stays 0 for the
+  // whole session), so gateSummoning is permanently false while the vehicle
+  // reports DAS as AP-active. The only way "AP active" can coexist with PARK on
+  // this car is a Summon session, so treat PARK as Summon evidence for R79 too.
+  // Without this the 2 Hz 0x3FD mux1 echo keeps running during Summon and the
+  // car reads the takeover bits as a driver grab ("cruise control disabled").
+  summonConfirmed = gateSummoning || gateParked;
   manual = r79ManualSuppression;
   allowManualDriving = r79ApGateConfig.allowManualDriving;
   postApOffHold = r79PostApOffHold;
@@ -4552,8 +4580,12 @@ static void r79FixedTick() {
 
 static bool r79DmsWorkPendingSnapshot() {
   bool pending;
+  uint8_t mode;
   portENTER_CRITICAL(&r79LabMux);
-  pending = r79RetryPending || r79FixedQuietState.pending;
+  mode = r79ModeSanitizePure(r79TransportMode);
+  pending = r79RetryPending ||
+      (mode == R79_MODE_2_PURE
+          ? r79Mode2DelayedState.pending : r79FixedQuietState.pending);
   portEXIT_CRITICAL(&r79LabMux);
   return pending;
 }
@@ -4575,8 +4607,17 @@ static bool r79DmsOnlyTransmit(const twai_message_t &src) {
 static bool r79ProcessStockFrame(const twai_message_t &src, uint8_t mux,
                                  uint32_t nowMs) {
   bool r79Claimed = false;
-  r79FixedObserveStock(mux, nowMs);
-  if (mux == 1u) r79Claimed = r79FixedFastEcho(src);
+  uint8_t mode;
+  portENTER_CRITICAL(&r79LabMux);
+  mode = r79ModeSanitizePure(r79TransportMode);
+  portEXIT_CRITICAL(&r79LabMux);
+  if (mode == R79_MODE_2_PURE) {
+    if (mux == 1u) r79Claimed = r79Mode2FastEcho(src);
+    r79Mode2ObserveStock(mux, nowMs);
+  } else {
+    r79FixedObserveStock(mux, nowMs);
+    if (mux == 1u) r79Claimed = r79FixedFastEcho(src);
+  }
 
   if (mux == 1u) {
     const bool r79WorkPending = r79DmsWorkPendingSnapshot();
@@ -4633,15 +4674,88 @@ static void visionControlObserveStock(const twai_message_t &src, uint32_t txEpoc
 
 
 
+// Mode 2 mirrors the V14 MUX1 payload policy without vehicle-version detection.
+// It is deliberately a single zero-wait attempt: no queue flush, retry schedule,
+// bit18 override, or LAB bit43 overlay is allowed here.
+static bool r79Mode2FastEcho(const twai_message_t &src) {
+  if (src.data_length_code < 8 || readMuxID(src.data) != 1u) return false;
+  const uint32_t apGeneration = r79ApGateGenerationSnapshot();
+  const uint32_t now = (uint32_t)millis();
+  if (!r79FastReactiveGateOpen()) return false;
+
+  twai_message_t out = {};
+  out.identifier = 0x3FD;
+  out.data_length_code = 8;
+  out.flags = 0;
+  memcpy(out.data, src.data, 8);
+  (void)r79Mode2ApplyBitsPure(out.data, r79Hw3Active());
+
+  const esp_err_t err = r79ApGateTransmitGuarded(&out, 0u, apGeneration);
+  portENTER_CRITICAL(&r79LabMux);
+  r79FastEchoAttempts++;
+  if (err == ESP_OK) r79FastEchoTxOk++; else r79FastEchoTxFail++;
+  portEXIT_CRITICAL(&r79LabMux);
+  r79LabRecordTxResult(err == ESP_OK, out, R79LAB_TX_IMMEDIATE);
+  r79FastReactiveRecordTxState(err, now);
+  // A zero-wait Mode 2 attempt still owns the stock generation on failure.
+  return true;
+}
+
+static void r79Mode2ObserveStock(uint8_t mux, uint32_t nowMs) {
+  portENTER_CRITICAL(&r79LabMux);
+  const R79Mode2ObserveResultPure result = r79Mode2ObserveStockPure(
+      r79Mode2DelayedState, mux, nowMs, r79Mode2ReinjectEnabled,
+      r79Mode2DelayMs);
+  if (result.armed) r79QuietArmCount++;
+  portEXIT_CRITICAL(&r79LabMux);
+}
+
+static void r79Mode2Tick() {
+  const uint32_t apGeneration = r79ApGateGenerationSnapshot();
+  const uint32_t now = (uint32_t)millis();
+  const R79RuntimeStatus runtime = r79RuntimeStatusSnapshot(now);
+  uint8_t stock[8] = {};
+  bool haveStock = false;
+  R79Mode2DelayedActionPure action;
+  portENTER_CRITICAL(&r79LabMux);
+  action = r79Mode2DelayedStepPure(
+      r79Mode2DelayedState, now, runtime.state == R79_TX_STATE_ACTIVE);
+  if (action == R79_MODE2_DELAY_FIRE_PURE) {
+    haveStock = r79LabStockValid;
+    if (haveStock) memcpy(stock, r79LabLastStockRaw, sizeof(stock));
+    r79QuietFireCount++;
+  } else if (action == R79_MODE2_DELAY_DISALLOWED_PURE) {
+    r79QuietGuardSkip++;
+  }
+  portEXIT_CRITICAL(&r79LabMux);
+  if (action != R79_MODE2_DELAY_FIRE_PURE || !haveStock) return;
+
+  twai_message_t out = {};
+  out.identifier = 0x3FD;
+  out.data_length_code = 8;
+  out.flags = 0;
+  memcpy(out.data, stock, 8);
+  if (readMuxID(out.data) != 1u) return;
+  (void)r79Mode2ApplyBitsPure(out.data, r79Hw3Active());
+  const esp_err_t err = r79ApGateTransmitGuarded(&out, 0u, apGeneration);
+  r79LabRecordTxResult(err == ESP_OK, out, R79LAB_TX_PERIODIC);
+  r79FastReactiveRecordTxState(err, now);
+}
+
 static void r79TransportTick() {
-  r79FixedTick();
+  uint8_t mode;
+  portENTER_CRITICAL(&r79LabMux);
+  mode = r79ModeSanitizePure(r79TransportMode);
+  portEXIT_CRITICAL(&r79LabMux);
+  if (mode == R79_MODE_2_PURE) r79Mode2Tick();
+  else r79FixedTick();
 }
 
 // A native relevant-boundary check permits periodic work despite unrelated
 // RX backlog. Until ready, preserve quiet/retry reservations and service only
 // immediate recovery; native admission and hardware load recheck the boundary.
 static void r79TransportSliceTick(bool allowPeriodic) {
-  if (allowPeriodic) { r79FixedTick(); return; }
+  if (allowPeriodic) { r79TransportTick(); return; }
   portENTER_CRITICAL(&r79LabMux);
   const bool immediate = r79RetryPending &&
       r79RetryOriginKind == R79LAB_TX_IMMEDIATE;
@@ -4887,6 +5001,7 @@ static void injectTLSSC(const twai_message_t &src) {
     const uint32_t now = (uint32_t)millis();
     const uint32_t txEpoch = canTxEpochSnapshot();
     bool en, ap, noa, blockNoa, injected, clearPending;
+    bool summonConfirmed = false;
     portENTER_CRITICAL(&stateMux);
     en = tlsscEnabled;
     ap = gateAPActive;
@@ -4894,7 +5009,18 @@ static void injectTLSSC(const twai_message_t &src) {
     blockNoa = tlsscBlockInNoa;
     injected = tlsscInjectedActive;
     clearPending = tlsscClearPending;
+    // 与 R79 同一套召唤判据（见 r79FastReactiveGateOpen）：本车 0x3F8 SPR 在真实
+    // 召唤中从不置位，召唤期 DAS 又报 AP 激活，P 挡 + AP 只能是召唤会话。
+    summonConfirmed = gateSummoning || gateParked;
     portEXIT_CRITICAL(&stateMux);
+
+    // 召唤会话期间不碰 0x3FD mux0 —— 包括 bit38/39 置位和清除帧。车把任何
+    // 0x3FD 克隆都读成接管（"巡航控制已禁用"），召唤随即中止。召唤结束、档位
+    // 离开 P 后，下面的 desiredActive 会按真实 AP 状态重新决定注入或清除。
+    if (summonConfirmed) {
+      tlsscSummonShed++;
+      return;
+    }
 
     const bool highwayBlocked = tlsscHighwayGateBlocked(now);
     if (highwayBlocked) {
@@ -5576,12 +5702,23 @@ static void r79CfgLoad() {
   const uint32_t apPacked = prefs.getUInt("apctl", 2u << 8);
   const bool storedHw3 = prefs.getBool("hw3", false);
   const uint8_t stored = found ? bytes[1] : prefs.getUChar("bit18", R79_BIT18_DEFAULT_PURE);
-  // Retired mode and Mode2 fields are ignored; legacy blobs keep their layout.
+  // bytes[2] is the transport mode (1 = quiet fixed, 2 = delayed Mode 2);
+  // older blobs stored a fixed 1 there and bytes[7..9] were reserved zeros.
+  const uint8_t storedMode = found ? bytes[2] : prefs.getUChar(
+      "mode", R79_MODE_DEFAULT_PURE);
   const uint8_t storedMode1Wait = found ? bytes[3] : prefs.getUChar(
       "m1wait", R79_MODE1_WAIT_DEFAULT_PURE);
   const bool storedMode1Reinject = found ? bytes[4] != 0u : prefs.getBool("m1re", true);
   const uint16_t storedMode1Delay = found ? featureNvsU16(bytes + 5u) : prefs.getUShort(
       "m1delay", R79_FIXED_QUIET_DELAY_MS_PURE);
+  const bool mode2NeverUsed = found && storedMode == R79_MODE_DEFAULT_PURE &&
+      bytes[7] == 0u && bytes[8] == 0u && bytes[9] == 0u;
+  const bool storedMode2Reinject = found ? (mode2NeverUsed || bytes[7] != 0u)
+      : prefs.getBool("m2re", true);
+  const uint16_t storedMode2Delay = found
+      ? (mode2NeverUsed ? R79_MODE2_DELAY_DEFAULT_MS_PURE
+                        : featureNvsU16(bytes + 8u))
+      : prefs.getUShort("m2delay", R79_MODE2_DELAY_DEFAULT_MS_PURE);
   r79CfgReadOk = prefs.ok(); prefs.end();
   if (!r79CfgReadOk) return;
   R79ApGateConfigPure apConfig = {
@@ -5599,7 +5736,11 @@ static void r79CfgLoad() {
   r79Mode1TxWaitMode = r79Mode1WaitModeSanitizePure(storedMode1Wait);
   r79Mode1ReinjectEnabled = storedMode1Reinject;
   r79Mode1DelayMs = r79FixedQuietDelaySanitizePure(storedMode1Delay);
+  r79TransportMode = r79ModeSanitizePure(storedMode);
+  r79Mode2ReinjectEnabled = storedMode2Reinject;
+  r79Mode2DelayMs = r79Mode2DelaySanitizePure(storedMode2Delay);
   r79FixedQuietState = {};
+  r79Mode2DelayedState = {};
   r79RetryPending = false;
   r79RetryIndex = 0;
   r79RetryOriginKind = R79LAB_TX_NONE;
@@ -5684,33 +5825,38 @@ static bool r79Hw3Apply(bool enabled) {
 }
 
 struct R79CfgSnapshot {
-  uint8_t bit18, wait;
+  uint8_t bit18, mode, wait;
   bool reinject1;
   uint16_t delay1;
+  bool reinject2;
+  uint16_t delay2;
 };
 static R79CfgSnapshot r79CfgRuntimeSnapshot() {
   portENTER_CRITICAL(&r79LabMux);
-  const R79CfgSnapshot value = {r79Bit18Policy,
-      r79Mode1TxWaitMode, r79Mode1ReinjectEnabled, r79Mode1DelayMs};
+  const R79CfgSnapshot value = {r79Bit18Policy, r79TransportMode,
+      r79Mode1TxWaitMode, r79Mode1ReinjectEnabled, r79Mode1DelayMs,
+      r79Mode2ReinjectEnabled, r79Mode2DelayMs};
   portEXIT_CRITICAL(&r79LabMux);
   return value;
 }
 static void r79CfgRuntimeRestore(const R79CfgSnapshot &value) {
   portENTER_CRITICAL(&r79LabMux);
-  r79Bit18Policy = value.bit18;
+  r79Bit18Policy = value.bit18; r79TransportMode = value.mode;
   r79Mode1TxWaitMode = value.wait; r79Mode1ReinjectEnabled = value.reinject1;
-  r79Mode1DelayMs = value.delay1;
+  r79Mode1DelayMs = value.delay1; r79Mode2ReinjectEnabled = value.reinject2;
+  r79Mode2DelayMs = value.delay2;
+  r79Mode2DelayedState = {};
   portEXIT_CRITICAL(&r79LabMux);
 }
 
 static bool r79CfgPersistCandidate(const R79CfgSnapshot &value) {
   if (!featureConfigNvsReadOk || !r79CfgReadOk) return false;
   const uint16_t d1 = r79FixedQuietDelaySanitizePure(value.delay1);
-  // Preserve schema-1 layout for existing installations. Retired mode is fixed
-  // to 1 and the unused tail is zero; neither controls runtime behavior.
-  const uint8_t bytes[10] = {1u, r79Bit18PolicySanitizePure(value.bit18), 1u,
-      r79Mode1WaitModeSanitizePure(value.wait),
-      (uint8_t)value.reinject1, (uint8_t)d1, (uint8_t)(d1 >> 8u), 0u, 0u, 0u};
+  const uint16_t d2 = r79Mode2DelaySanitizePure(value.delay2);
+  const uint8_t bytes[10] = {1u, r79Bit18PolicySanitizePure(value.bit18),
+      r79ModeSanitizePure(value.mode), r79Mode1WaitModeSanitizePure(value.wait),
+      (uint8_t)value.reinject1, (uint8_t)d1, (uint8_t)(d1 >> 8u),
+      (uint8_t)value.reinject2, (uint8_t)d2, (uint8_t)(d2 >> 8u)};
   return nvsCheckedWriteBlob("r79", "cfg3282", bytes, sizeof(bytes));
 }
 static bool r79CfgSave() {

@@ -94,8 +94,8 @@ static bool feifanS3AnyOn() {
 
 static bool feifanS3Snap(uint8_t kind) {
   switch (kind) {
-  case FF_S3_STROBE: return ffLightStrobeGesture;
-  case FF_S3_HIGHBEAM: return ffLightAp;
+  case FF_S3_STROBE: return lightingStrobeGesture;
+  case FF_S3_HIGHBEAM: return lightingPermission;
   case FF_S3_OFFROAD: return s3OffroadOn;
   case FF_S3_ESPOFF: return s3EspOffOn;
   case FF_S3_BOOST: return s3BoostOn;
@@ -136,9 +136,9 @@ static bool feifanS3Set(uint8_t kind, bool on, const char *&note) {
   note = "applied";
   switch (kind) {
   case FF_S3_STROBE:
-    return ffLightingSetStrobe(on);
+    return lightingSetStrobeActive(on);
   case FF_S3_HIGHBEAM:
-    return ffLightingSetHighBeam(on);
+    return lightingSettingsSave(on, lightingBrakeMode);
   case FF_S3_OFFROAD:
   case FF_S3_ESPOFF:
     // 两种模式共用 0x2B6，互斥（原工程 ESP 变量只能取一个值）
@@ -258,8 +258,8 @@ static void feifanS3Observe(uint16_t id, const uint8_t *d, uint8_t n) {
 // ── 状态回读（给 /api/feifan/status） ──────────────────────────
 static String feifanS3ConfigJson() {
   String j = "{";
-  j += "\"q1a\":"; j += ffLightStrobeGesture ? "true" : "false";
-  j += ",\"q1b\":"; j += ffLightAp ? "true" : "false";
+  j += "\"q1a\":"; j += lightingStrobeGesture ? "true" : "false";
+  j += ",\"q1b\":"; j += lightingPermission ? "true" : "false";
   j += ",\"q1c\":false";
   j += ",\"q1d\":"; j += s3OffroadOn ? "true" : "false";
   j += ",\"q1e\":"; j += s3EspOffOn ? "true" : "false";
@@ -269,7 +269,7 @@ static String feifanS3ConfigJson() {
   j += ",\"speedKph\":"; j += String((int)s3SpeedKph);
   // 旧爆闪诊断位已随 feifan_strobe.h 移除；新灯光整页看 status.lighting /
   // /api/lighting/stats。这里保留同名字段避免老前端读取断裂，值指向新模块。
-  j += ",\"strobeArm\":"; j += ffLightStrobeGesture ? "true" : "false";
+  j += ",\"strobeArm\":"; j += lightingStrobeGesture ? "true" : "false";
   j += ",\"stalkByte\":0";
   j += ",\"stalkRx\":0";
   j += ",\"txOk\":"; j += String((unsigned long)s3TxOk);

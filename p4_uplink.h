@@ -13,7 +13,7 @@
 //   · AP 的 DHCP 要把 DNS 改成上游的 DNS，否则客户端「有 IP 但解析不了域名」，
 //     看起来还是没网 —— 这一步最容易漏；
 //   · 连不上时不阻塞：WiFi.begin() 只是发起，真正的状态由 p4UpLoop() 每秒轮询，
-//     失败每 15 s 重试一次，不重启任何总线。
+//     失败按 15s→60s→300s 退避重试（P 挡驻车时上限 30s），不重启任何总线。
 //
 // 注意：不要调 WiFi.disconnect(true) / WiFi.mode(WIFI_OFF)。本机 Wi-Fi 是
 // esp-hosted（P4 + C6），关掉 Wi-Fi 会把 Hosted 传输一起拆掉，页面上就再也
@@ -28,6 +28,11 @@
 #define P4_UP_PASS "up_pass"
 #define P4_UP_ON "up_on"
 #define P4_UP_RETRY_MS 15000u
+// 连不上时的退避：前 3 次 15s → 再 3 次 60s → 之后 300s；连上即复位。
+// 车在 P 挡驻车（到家/停车）时上限压到 30s，保证进车库后很快回连。
+#define P4_UP_RETRY_MID_MS 60000u
+#define P4_UP_RETRY_MAX_MS 300000u
+#define P4_UP_RETRY_PARKED_MS 30000u
 
 static String p4UpSsid;
 static String p4UpPass;
@@ -36,12 +41,22 @@ static bool p4UpHaveCfg = false;
 static bool p4UpPending = false;      // 需要重新发起连接
 static bool p4UpConnected = false;
 static bool p4UpNapt = false;
+static uint8_t p4UpFailStreak = 0;    // 连续未连上的重试次数（用于退避）
 static uint32_t p4UpLastTryMs = 0;
 static uint32_t p4UpAttempts = 0;
 static uint32_t p4UpConnectedMs = 0;
 static char p4UpLastErr[40] = "";
 
 static bool p4UplinkWanted() { return p4UpEnabled && p4UpHaveCfg; }
+// 由 web_api.h 定义（vehicle_logic.h 的 gateParked 在 p4_uplink.h 之后才可见）
+static bool p4UpVehicleParked();
+static uint32_t p4UpRetryIntervalMs() {
+  uint32_t ms = P4_UP_RETRY_MS;
+  if (p4UpFailStreak >= 6) ms = P4_UP_RETRY_MAX_MS;
+  else if (p4UpFailStreak >= 3) ms = P4_UP_RETRY_MID_MS;
+  if (p4UpVehicleParked() && ms > P4_UP_RETRY_PARKED_MS) ms = P4_UP_RETRY_PARKED_MS;
+  return ms;
+}
 
 static void p4UpLoad() {
   Preferences p;
@@ -127,6 +142,7 @@ static void p4UpLoop() {
     p4UpPending = false;
     p4UpAttempts++;
     p4UpLastTryMs = now;
+    p4UpFailStreak = 0;
     if (WiFi.getMode() != WIFI_AP_STA) {
       if (!WiFi.mode(WIFI_AP_STA)) {
         snprintf(p4UpLastErr, sizeof(p4UpLastErr), "mode-failed");
@@ -139,6 +155,7 @@ static void p4UpLoop() {
 
   const bool linked = (WiFi.status() == WL_CONNECTED);
   if (linked) {
+    p4UpFailStreak = 0;
     if (!p4UpConnected) {
       p4UpConnected = true;
       p4UpConnectedMs = now;
@@ -154,8 +171,9 @@ static void p4UpLoop() {
 
   p4UpConnected = false;
   p4UpNapt = false;
-  if ((uint32_t)(now - p4UpLastTryMs) >= P4_UP_RETRY_MS) {
+  if ((uint32_t)(now - p4UpLastTryMs) >= p4UpRetryIntervalMs()) {
     p4UpAttempts++;
+    p4UpFailStreak++;
     p4UpLastTryMs = now;
     WiFi.begin(p4UpSsid.c_str(), p4UpPass.c_str());
   }
@@ -171,6 +189,9 @@ static String p4UpStatusJson() {
   j += ",\"ip\":\""; j += p4UpConnected ? WiFi.localIP().toString() : String(""); j += "\"";
   j += ",\"rssi\":"; j += p4UpConnected ? String((int)WiFi.RSSI()) : String("0");
   j += ",\"attempts\":"; j += (unsigned long)p4UpAttempts;
+  j += ",\"failStreak\":"; j += (unsigned)p4UpFailStreak;
+  j += ",\"retryMs\":"; j += (unsigned long)p4UpRetryIntervalMs();
+  j += ",\"parked\":"; j += p4UpVehicleParked() ? "true" : "false";
   j += ",\"upSec\":"; j += p4UpConnected ? (unsigned long)((millis() - p4UpConnectedMs) / 1000UL) : 0UL;
   j += ",\"stations\":"; j += String((int)WiFi.softAPgetStationNum());
   j += ",\"error\":\""; j += p4UpLastErr; j += "\"";
