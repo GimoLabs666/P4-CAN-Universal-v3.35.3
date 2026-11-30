@@ -9,6 +9,18 @@ The dashboard is a single-page web app embedded in the firmware (gzip-compressed
 - Upstream: [06066060606060/P4can-universal-unlock](https://github.com/06066060606060/P4can-universal-unlock) (GPL-3.0)
 - Releases: `P4-CAN-Universal-v3.35.3.ino.bin` for OTA, `P4-CAN-Universal-v3.35.3.ino.merged.bin` (32 MB, full flash image, flash at `0x0`) for USB/esptool
 
+## Screenshots
+
+<p align="left">
+  <img src="docs/screenshots/home.png" width="330" alt="Dashboard home: vehicle card, gear, Autopilot state, BMS ring, bus state">
+  <img src="docs/screenshots/experimental.png" width="330" alt="Experimental page: master kill switch as the first row">
+</p>
+
+Left: home / status page — vehicle card, gear, Autopilot and NOA state, real BMS ring (`0x292` / `0x33A`), three-bus health and injection counters.
+Right: the Experimental page, where the first row is this branch's global kill switch.
+
+Both images are rendered from the very `dashboard_source.html` this firmware embeds, driven by a mock API — the numbers are illustrative, not a recording of a real drive.
+
 ---
 
 ## Upstream projects & acknowledgements
@@ -167,6 +179,18 @@ GNU GPL v3 or later (`LICENSE`), matching upstream. Redistributing this firmware
 
 - 上游主项目：[06066060606060/P4can-universal-unlock](https://github.com/06066060606060/P4can-universal-unlock)（GPL-3.0）
 - 发布包：`P4-CAN-Universal-v3.35.3.ino.bin` 用于 OTA；`P4-CAN-Universal-v3.35.3.ino.merged.bin`（32 MB 整片镜像，从 `0x0` 写入）用于 USB 刷写
+
+## 界面截图
+
+<p align="left">
+  <img src="docs/screenshots/home.png" width="330" alt="首页：车辆卡、挡位、自动驾驶状态、BMS 环图、三路总线状态">
+  <img src="docs/screenshots/experimental.png" width="330" alt="实验页：首行即全部功能总开关">
+</p>
+
+左：首页 / 状态页——车辆卡、挡位、自动驾驶与 NOA 状态、BMS 环图（`0x292` / `0x33A`）、三路总线健康度与注入计数。
+右：实验页，第一行就是本分支新加的「全部功能总开关」。
+
+两张图都是用固件里内嵌的这份 `dashboard_source.html` 渲染的，接口喂的是 mock 数据——数字仅作示意，不是某次实车行车的记录。
 
 ## 上游项目与致谢
 
